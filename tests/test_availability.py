@@ -474,3 +474,22 @@ def test_root_template_passes_the_parameter_through():
     assert root["Parameters"]["EnableAvailabilityExtract"]["Default"] == "no"
     params = root["Resources"]["OutputS3ExtractSetup"]["Properties"]["Parameters"]
     assert params["EnableAvailabilityExtract"] == "EnableAvailabilityExtract"
+
+
+# --- setup script pass-through --------------------------------------------------
+
+def test_setup_reads_enable_availability_extract_only_when_present(tmp_path):
+    from conftest import load_script
+    module, _ = load_script("DataCollectionSetup.py")
+    f = tmp_path / "params.txt"
+    f.write_text("EnableHealthModule: yes\nOutputMode: s3\n")
+    assert module.read_parameters(str(f))["EnableAvailabilityExtract"] == ""
+    f.write_text("EnableHealthModule: yes\nEnableAvailabilityExtract: yes\n")
+    assert module.read_parameters(str(f))["EnableAvailabilityExtract"] == "yes"
+
+
+def test_setup_only_overrides_the_parameter_when_set():
+    from conftest import read_source
+    src = read_source("DataCollectionSetup.py")
+    assert "if parameters_dict['EnableAvailabilityExtract'] in ('yes', 'no'):" in src
+    assert "EnableAvailabilityExtract={parameters_dict['EnableAvailabilityExtract']}" in src
