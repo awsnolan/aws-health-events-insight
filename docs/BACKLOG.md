@@ -50,6 +50,160 @@ section.
      flood.
    - Apply the neutral vocabulary from item 3.
 
+5. **Monthly service-availability CSV (minutes available per in-scope service).**
+   Status: **built, awaiting deploy validation.** Template, Lambda, root
+   pass-through, tests (`tests/test_availability.py`) and docs are in. Not yet run
+   against real Athena data. Remaining: deploy with
+   `EnableAvailabilityExtract=yes`, run for a closed month, and reconcile 2-3
+   services by hand against the Health console. Size was M (about 4-5 dev days).
+
+   **Goal.** For a chosen calendar month, write one CSV listing every in-scope
+   service (`in_use=Y` in `services_in_use.csv`) with the minutes it was available.
+   Example for October 2026 (31 days x 24 x 60 = 44,640 minutes): Simple Queue
+   Service with no events shows 44640. Directory Service with one 34-minute event
+   in Sydney shows 44606.
+
+   **Basis and caveat.** Minutes are derived from the Health event's recorded
+   open-to-resolved window, not measured impact (see the caveat block under
+   "Data quality / SLA correctness"). Name the column `minutes_available`, add a
+   `basis` column with the value `health_event_window`, and carry the caveat in
+   the docs for this output.
+
+   **Calculation rules.**
+   - Month window is `[first day 00:00:00, next month 00:00:00)` in UTC, so
+     `period_minutes` is days x 1440 (no DST).
+   - Use the service-grain rows (already exploded for `MULTIPLE_SERVICES` and
+     normalised with `canon()`), `issue` category only, latest version per
+     `(event_arn, affected_account)`.
+   - Select events that overlap the month, not events that start in it. Clip each
+     event to the month window, so an event running 23:50 on 30 Sep to 00:10 on
+     1 Oct counts 10 minutes in October.
+   - Merge overlapping intervals per service (and region) before summing. Two
+     events at 10:00-10:20 and 10:10-10:40 are 40 minutes, not 50. The merge also
+     collapses the same public event reported once per affected account, so no
+     separate de-duplication step is needed.
+   - `minutes_impacted` = merged seconds / 60, rounded once at the end (not per
+     event). `minutes_available` = `period_minutes` - `minutes_impacted`.
+   - An event with `end_time` null counts to the end of the month (or to run time
+     for the current month) and is counted in `open_event_count`. This resolves
+     the "Duration of open events" item below for this output.
+   - Current month is month-to-date: `period_minutes` is minutes elapsed to run
+     time, and `month_complete` = `N`.
+   - **One scope file for both outputs.** The service list is the same
+     `services_in_use.csv` the issue/service extract uses, at the same S3 key
+     (`DataCollection-metadata/ReferenceOds/ServicesInUse/services_in_use.csv`),
+     read fresh on every run. No copy, no second list. An operator edit to
+     `in_use` changes both outputs on their next run.
+   - **Same rules, same code behaviour.** In scope means `in_use` = `Y`
+     (case-insensitive, trimmed), via the same `flag_for()` logic. Matching uses
+     the same `canon()` + `ALIAS` normalisation, so `MULTIPLE_SERVICES` long names
+     land on the same key in both outputs. `N`, blank and `UNREVIEWED` services
+     get no row.
+   - **Read-only on the reference.** Only the existing extract Lambda creates and
+     rewrites the file (enumeration, `new_services.csv`). The availability Lambda
+     only reads it, so there is a single writer and no race. Its role gets
+     `s3:GetObject` on that key, not `PutObject`.
+   - Rows come from the reference, not from observed events, so services with
+     zero events still appear at full minutes. A service must be in the file to
+     appear. Requires `ServiceUsageMode` other than `off`; fail with a clear
+     error if the file is missing or empty.
+   - One difference to document: the issue extract always keeps account-specific
+     events, whatever the service's flag. The availability output has rows only
+     for `Y` services, so an account-specific event on an `N` service produces no
+     row.
+   - Display name is the reference `service_name` column, which the operator can
+     edit (e.g. `SQS` to `Simple Queue Service`).
+
+   **Output.** `heidi-extracts/availability/month=YYYY-MM/latest/availability.csv`
+   plus a `run=<ts>/` copy. Columns: `month`, `service`, `service_key`, `region`
+   (per decision 1), `period_minutes`, `minutes_impacted`, `minutes_available`,
+   `availability_pct`, `event_count`, `open_event_count`, `month_complete`,
+   `basis`.
+
+   **Decisions (confirmed).**
+   1. *Grain:* one row per in-scope service per region in `RegionScope` for
+      regional services. Global services (Route 53, CloudFront, IAM, Billing;
+      `GLOBAL_SERVICES` in the Lambda) get a single `global` row instead, counting
+      their events in any region, and no regional rows. A regional service never
+      gets a `global` row; a global-region event on one reduces each of its
+      region rows. If `RegionScope` is empty, regional services get one `all` row
+      where impact in any region counts. (An earlier build gave every service a
+      `global` row; corrected.)
+   2. *Time zone:* UTC. (A Sydney-calendar month would differ: daylight saving
+      starts on 4 October 2026, giving 44,580 minutes for a Sydney October.)
+   3. *"Recovered" components of `MULTIPLE_SERVICES` events:* count them at the
+      full event window, so the figure is a conservative upper bound on
+      downtime. The structured data has no per-service recovery time.
+   4. *Long-open events:* count them (visible via `open_event_count`) rather than
+      cap. Revisit once real data shows how often it happens.
+
+   **Design (durability).**
+   - Separate Lambda in `S3ExtractModule.yaml`, not an addition to the existing
+     extract function. A fault in the new code must not stop the issue/service
+     extracts, and the inline function is already about 300 lines. Gate it on a
+     new `EnableAvailabilityExtract` parameter (default `no`), passed through
+     `HeidiRoot.yaml`, `ParametersDataCollection.txt` and the README table.
+   - Query Athena for overlapping events only, then do the interval math in
+     Python in pure functions (`month_window`, `clip`, `merge`, `build_rows`) with
+     no I/O. That keeps the logic unit-testable and independent of the Athena
+     result shape.
+   - Idempotent and recomputable: the output is a pure function of the lake plus
+     the reference CSV plus the month. Re-running a month overwrites `latest/` and
+     adds a `run=` copy, so late-closing events are picked up by a rerun and the
+     history shows how the figure moved.
+   - Invocation: the daily schedule writes the current (month-to-date) and
+     previous month. On-demand and backfill by invoking with
+     `{"months": ["2026-10"]}` or `{"from": "2026-01", "to": "2026-10"}`. Validate
+     input against `^\d{4}-(0[1-9]|1[0-2])$` before it reaches SQL or an S3 key.
+   - Reuse `canon()`, `ALIAS` and `flag_for()` by copy, plus tests asserting the
+     two inline copies are identical and that both functions get the same
+     `SERVICES_IN_USE_KEY` value from one template parameter or constant. These
+     tests are what keeps "same services_in_use.csv" true over time. Move to a
+     shared packaged module only if a third consumer appears.
+   - IAM: same scoped Athena/Glue statements as the existing role, as a separate
+     role for the new function. S3 write is limited to the
+     `heidi-extracts/availability/` prefix, and read-only elsewhere, including
+     the reference key.
+   - Months older than about 90 days only have data if the lake already held it
+     at the time. Document that backfill (`HealthEventBackFill*.py`) must have run
+     for them.
+
+   **Work breakdown.**
+   | # | Task | Est. |
+   |---|---|---|
+   | 1 | Decisions 1-4 confirmed (recorded above) | done |
+   | 2 | Pure interval functions + unit tests for the cases below | done |
+   | 3 | Athena overlap query + wiring to the reference CSV and region scope | done (SQL not yet run on Athena) |
+   | 4 | Lambda, role, schedule, parameter and `HeidiRoot.yaml` pass-through; template tests | done |
+   | 5 | Deploy, run for a real closed month, reconcile 2-3 services by hand against the Health console | 1d |
+   | 6 | README section, caveat text, `FORK-NOTES.md` update, sample output | done (no sample output yet) |
+
+   **Test cases (written first, in `tests/`).**
+   - No events gives `period_minutes` and 100%. October 2026 gives 44640.
+   - One 34-minute event gives 44606.
+   - Event spanning a month boundary counts only the in-month part, in both months.
+   - Overlapping events merge. Adjacent events (end equals next start) add up.
+   - Same event across several accounts counts once.
+   - `MULTIPLE_SERVICES` event hits each component service.
+   - Global event reduces every region row of that service.
+   - Open event in a closed month clips to month end and is flagged. Open event in
+     the current month runs to run time.
+   - February in a leap and a non-leap year. Current month is `month_complete=N`.
+   - Service marked `N` or unreviewed is absent. Service in the reference with no
+     events is present at full minutes.
+   - Parity: for a fixture reference file, the set of `Y` services in the
+     availability output equals the set flagged `Y` by the issue extract's
+     `flag_for()`. The availability role has no write access to the reference key.
+   - Invalid `months` input is rejected.
+
+   **Out of scope.** Measured availability, SLA tier or credit calculation,
+   QuickSight datasets for this output, per-account availability, and
+   `scheduledChange` events.
+
+   **Depends on / overlaps.** "UTC column labels" (naming), "Duration of open
+   events" (resolved here for this output), "Health is not an authoritative SLA
+   record" (caveat text).
+
 ## Additional (identified during the build)
 
 ### Dashboard / analysis

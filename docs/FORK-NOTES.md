@@ -298,3 +298,35 @@ Formation grant**, so Athena returns `TABLE_NOT_FOUND` until the
 `IAM_ALLOWED_PRINCIPALS` grant is re-applied to it (see the LF section). This
 makes the LF-grants-as-code backlog item effectively required for S3-only
 redeploys, not optional.
+
+## Monthly availability extract
+
+`AvailabilityFunction` (opt-in via `EnableAvailabilityExtract`, in
+`OutputModule/S3ExtractModule.yaml`) writes
+`heidi-extracts/availability/month=YYYY-MM/{latest,run=<ts>}/availability.csv`.
+Backlog item 5 has the full spec and decisions; the points worth knowing when
+maintaining it:
+
+- **Separate function and role** from `S3ExtractFunction`, so a fault here cannot
+  stop the issue/service extract. It can write only under
+  `heidi-extracts/availability/` and `heidi-extract-tmp/`.
+- **Same scope file.** It reads `services_in_use.csv` (same key) on every run and
+  never writes it. `ALIAS`, `canon()` and `flag_for()` are copies of the extract
+  function's; `tests/test_availability.py` fails if they drift or if the
+  `SERVICES_IN_USE_KEY` values differ.
+- **Global services** (`GLOBAL_SERVICES`: Route 53, CloudFront, IAM, Billing) get
+  one `global` row and no regional rows. All other services get regional rows
+  only, never a `global` row. The set is short and tool-maintained; the Lambda
+  response lists `global_events_for_non_global_services` so it can be extended,
+  and `services_without_rows` for in-scope services with no applicable region
+  (e.g. `RegionScope=global` with a regional service).
+- **Calculation** is in pure functions (`month_window`, `merged_seconds`,
+  `build_rows`) with no I/O. Events overlapping the month are clipped, merged per
+  service and region, then rounded once to whole minutes. All times are UTC.
+- **Gaps are surfaced, not hidden.** `MULTIPLE_SERVICES` events whose affected
+  list did not parse contribute nothing; their ARNs are logged and returned in the
+  Lambda response (`unparsed_multi_service_events`). Rows that cannot be parsed
+  are counted in `skipped_events`.
+- **Event times are lifecycle, not measured impact** (see the caveat in
+  `BACKLOG.md`). Open events are counted to the end of the month or to now, and
+  flagged in `open_event_count`.

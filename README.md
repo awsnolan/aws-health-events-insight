@@ -108,6 +108,29 @@ Independently, **`RegionScope`** takes a comma-separated region allowlist (e.g. 
 
 In `flag`/`filter` mode the Lambda maintains a `services_in_use.csv` reference (under `DataCollection-metadata/ReferenceOds/ServicesInUse/`, sample in the repo) that enumerates the services actually seen in your data — you just edit the `in_use` column (`Y`/`N`). Services it hasn't seen classified before are kept, flagged `UNREVIEWED`, and reported each run under `heidi-extracts/service-review/`, so new AWS services that ship never get silently hidden. Matching is normalized and alias-mapped so Health's service codes and the long names in `MULTIPLE_SERVICES` events line up. Full detail in [docs/FORK-NOTES.md](docs/FORK-NOTES.md).
 
+### Monthly availability extract (optional)
+Set `EnableAvailabilityExtract=yes` (default `no`; `OutputMode` must include S3 and `ServiceUsageMode` must not be `off`) to also write one CSV per calendar month with the **minutes available** for each in-scope service:
+
+`heidi-extracts/availability/month=YYYY-MM/latest/availability.csv` (plus a `run=<timestamp>/` copy)
+
+| Column | Meaning |
+|---|---|
+| `month`, `service`, `service_key`, `region` | Regional services get one row per region in `RegionScope`. Global services (Route 53, CloudFront, IAM, Billing) get a single `global` row instead, counting their events whichever region Health reports. With `RegionScope` empty, regional services get one row with region `all`, where impact in any region counts. |
+| `period_minutes` | Minutes in the month (UTC), or minutes elapsed so far for the current month. |
+| `minutes_impacted`, `minutes_available` | Union of the event windows, clipped to the month, so overlapping events are not double counted. `minutes_available` = `period_minutes` - `minutes_impacted`. |
+| `availability_pct` | `minutes_available` / `period_minutes`, 4 decimals. |
+| `event_count`, `open_event_count` | Distinct events in the figure, and how many of them have no end time yet (counted to month end, or to now). |
+| `month_complete` | `N` for the current month (month-to-date). |
+| `basis` | Always `health_event_window`. |
+
+Example: October 2026 has 44,640 minutes. A service with no events shows 44640. One with a single 34-minute event in Sydney shows 44606.
+
+The service list is the same `services_in_use.csv` the issue/service extract uses (`in_use=Y` only, read fresh each run, never written by this function), so a service must be listed there to appear. A global-region event on a regional service reduces each of its region rows. The set of global services is fixed in the Lambda (`GLOBAL_SERVICES`); the Lambda response lists any other service that had a global-region event so the set can be extended. Components listed as "now operating normally" in multi-service events are counted at the full event window.
+
+The schedule (`ExtractSchedule`) rewrites the previous and current month. To build or rebuild other months, invoke the function (name in the nested stack output `AvailabilityFunctionName`) with a payload such as `{"months": ["2026-10"]}` or `{"from": "2026-01", "to": "2026-10"}` (max 36 months). Data older than the Health API's roughly 90-day window is only present if it was already in the lake or has been backfilled.
+
+> The figures come from the Health event's recorded open-to-resolved window in UTC, not a measurement of customer-facing impact. Confirm against the AWS Health Dashboard service-history post before relying on them for an SLA claim.
+
 ## **Prerequisites**
 
 1. To backfill your existing health events, the solution uses the AWS Health API. You need a **Business Support or Enterprise Support** plan from AWS Support to use this API. (Basic and Developer Support do not include Health API access.)

@@ -149,6 +149,14 @@ Parameters:
       Optional comma-separated allowlist of regions to keep in the S3 extract,
       e.g. "global,ap-southeast-2". Empty (default) keeps all regions. Rows
       outside the list are dropped. Use "global" for global-service events.
+  EnableAvailabilityExtract:
+    Type: String
+    Default: "no"
+    AllowedValues: [ "yes", "no" ]
+    Description: >-
+      When OutputMode includes S3, also deploy the monthly availability extract
+      (minutes available per in-scope service per region). Reads the same
+      services_in_use.csv as the S3 extract, so ServiceUsageMode must not be "off".
 
 Conditions:
   EnableHealthModule: !Equals [ !Ref EnableHealthModule, "yes"]
@@ -323,3 +331,4 @@ Resources:
         ExtractSchedule: !Ref ExtractSchedule
         ServiceUsageMode: !Ref ServiceUsageMode
         RegionScope: !Ref RegionScope
+        EnableAvailabilityExtract: !Ref EnableAvailabilityExtract
