@@ -51,11 +51,11 @@ section.
    - Apply the neutral vocabulary from item 3.
 
 5. **Monthly service-availability CSV (minutes available per in-scope service).**
-   Status: **built, awaiting deploy validation.** Template, Lambda, root
-   pass-through, tests (`tests/test_availability.py`) and docs are in. Not yet run
-   against real Athena data. Remaining: deploy with
-   `EnableAvailabilityExtract=yes`, run for a closed month, and reconcile 2-3
-   services by hand against the Health console. Size was M (about 4-5 dev days).
+   Status: **deployed; Athena query validated.** Deployed with
+   `EnableAvailabilityExtract=yes` via OneClickSetup. First run wrote 2026-10 and
+   2026-11 for 112 in-scope services (224 rows, one per service per month), with
+   no skipped or unparsed events. Remaining: reconcile impacted services by hand
+   against the Health console. Size was M (about 4-5 dev days).
 
    **Goal.** For a chosen calendar month, write one CSV listing every in-scope
    service (`in_use=Y` in `services_in_use.csv`) with the minutes it was available.
@@ -173,9 +173,9 @@ section.
    |---|---|---|
    | 1 | Decisions 1-4 confirmed (recorded above) | done |
    | 2 | Pure interval functions + unit tests for the cases below | done |
-   | 3 | Athena overlap query + wiring to the reference CSV and region scope | done (SQL not yet run on Athena) |
+   | 3 | Athena overlap query + wiring to the reference CSV and region scope | done (validated on Athena) |
    | 4 | Lambda, role, schedule, parameter and `HeidiRoot.yaml` pass-through; template tests | done |
-   | 5 | Deploy, run for a real closed month, reconcile 2-3 services by hand against the Health console | 1d |
+   | 5 | Deploy, run for a real closed month, reconcile 2-3 services by hand against the Health console | deployed and run; reconciliation pending |
    | 6 | README section, caveat text, `FORK-NOTES.md` update, sample output | done (no sample output yet) |
 
    **Test cases (written first, in `tests/`).**
