@@ -552,6 +552,7 @@ Resources:
           NAMES_KEY = os.environ.get('SERVICE_NAMES_KEY',
               'DataCollection-metadata/ReferenceOds/ServiceNames/service_names.csv')
           MAX_MONTHS = 36
+          MAX_DETAIL = 200
           # Services with no regional footprint (canonical keys, as from canon()).
           # Each gets a single "global" row, counting events in any region, and no
           # per-region rows. Every other service gets per-region rows only.
@@ -769,7 +770,7 @@ Resources:
               for svc in services:
                   is_global = svc['key'] in GLOBAL_SERVICES
                   for region in row_regions_for(svc, regions):
-                      ivals, arns, open_arns = [], set(), set()
+                      ivals, arns, open_arns, counted = [], set(), set(), {}
                       for e in by_key.get(svc['key'], []):
                           if not is_global and not region_match(region, e['region']):
                               continue
@@ -779,6 +780,7 @@ Resources:
                               continue
                           ivals.append((s, en))
                           arns.add(e['arn'])
+                          counted[(e['arn'], e['start'], e['end'])] = e
                           if e['end'] is None:
                               open_arns.add(e['arn'])
                       impacted = min(to_minutes(merged_seconds(ivals)), period)
@@ -791,8 +793,20 @@ Resources:
                           'event_count': len(arns), 'open_event_count': len(open_arns),
                           'month_complete': 'Y' if complete else 'N',
                           'basis': 'health_event_window',
-                          'name_source': svc.get('name_source', 'reference')})
+                          'name_source': svc.get('name_source', 'reference'),
+                          '_events': [counted[k] for k in sorted(counted, key=lambda k: (k[1], k[0]))]})
               return rows
+
+          def detail_for(month, rows):
+              # Which events make up each row's figure (diagnostics; not in the CSV).
+              out = []
+              for r in rows:
+                  for e in r.get('_events', []):
+                      out.append({'month': month, 'service_key': r['service_key'], 'region': r['region'],
+                                  'event_arn': e['arn'], 'event_region': e['region'],
+                                  'start_utc': e['start'].strftime('%Y-%m-%d %H:%M:%S'),
+                                  'end_utc': e['end'].strftime('%Y-%m-%d %H:%M:%S') if e['end'] else 'open'})
+              return out
 
           # ---- I/O ---------------------------------------------------------
           def run(query):
@@ -879,6 +893,9 @@ Resources:
               now = datetime.now(timezone.utc).replace(tzinfo=None)
               ts = str(int(time.time() * 1000))
               months = resolve_months(event, now)
+              detail = (event or {}).get('detail', False)
+              if not isinstance(detail, bool):
+                  raise ValueError('detail must be true or false')
               names = load_names()
               services = in_scope(load_reference(), names or {})
               if not services:
@@ -907,14 +924,17 @@ Resources:
 
               total = 0
               keys_with_rows = set()
+              detail_rows = []
               for m in months:
                   rows = build_rows(m, services, REGION_SCOPE, events, now)
+                  if detail:
+                      detail_rows.extend(detail_for(m, rows))
                   total += len(rows)
                   keys_with_rows.update(r['service_key'] for r in rows)
                   for key in ('heidi-extracts/availability/month=' + m + '/run=' + ts + '/availability.csv',
                               'heidi-extracts/availability/month=' + m + '/latest/availability.csv'):
                       write_csv(rows, key)
-              return {'ok': True, 'run': ts, 'months': months, 'services': len(services),
+              result = {'ok': True, 'run': ts, 'months': months, 'services': len(services),
                       'regions': REGION_SCOPE or ['all'], 'rows': total,
                       'skipped_events': bad,
                       'official_names_file_found': names is not None,
@@ -923,6 +943,10 @@ Resources:
                       'global_events_for_non_global_services': odd_global[:20],
                       'unparsed_multi_service_events': unparsed[:20],
                       'unparsed_multi_service_event_count': len(unparsed)}
+              if detail:
+                  result['detail_events'] = detail_rows[:MAX_DETAIL]
+                  result['detail_events_truncated'] = len(detail_rows) > MAX_DETAIL
+              return result
 
   AvailabilityScheduleRule:
     Type: AWS::Events::Rule

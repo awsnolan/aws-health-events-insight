@@ -577,6 +577,34 @@ def test_names_key_in_template_matches_the_synced_path():
     assert key == "DataCollection-metadata/" + NAMES_FILE.relative_to(SRC_DIR).as_posix()
 
 
+# --- detail output: which events make up each figure ----------------------------
+
+def test_detail_is_off_by_default_and_lists_counted_events_when_asked(av):
+    ref = [{"service_key": "ROUTE53", "service_name": "Route 53", "in_use": "Y"},
+           {"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
+    comp = [{"service": "Route 53", "service_status": "single", "region": "us-east-1", "event_arn": "arn:open",
+             "start_time": "2026-10-01 00:00:00.000", "end_time": ""},
+            {"service": "SQS", "service_status": "single", "region": "ap-southeast-2", "event_arn": "arn:closed",
+             "start_time": "2026-10-07 03:00:00.000", "end_time": "2026-10-07 03:34:00.000"}]
+    plain, _ = _run_handler(av, ref, comp, [])
+    assert "detail_events" not in plain
+    out, s3 = _run_handler(av, ref, comp, [], event={"months": ["2026-10"], "detail": True})
+    assert out["detail_events_truncated"] is False
+    by = {(d["service_key"], d["event_arn"]): d for d in out["detail_events"]}
+    assert by[("ROUTE53", "arn:open")] == {
+        "month": "2026-10", "service_key": "ROUTE53", "region": "global", "event_arn": "arn:open",
+        "event_region": "us-east-1", "start_utc": "2026-10-01 00:00:00", "end_utc": "open"}
+    assert by[("SQS", "arn:closed")]["end_utc"] == "2026-10-07 03:34:00"
+    # diagnostics never leak into the CSV
+    assert "_events" not in _latest(s3)[0]
+
+
+def test_detail_must_be_a_boolean(av):
+    ref = [{"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
+    with pytest.raises(ValueError):
+        _run_handler(av, ref, [], [], event={"months": ["2026-10"], "detail": "yes"})
+
+
 # --- parity with the issue/service extract: one scope file, one set of rules ---
 
 def test_alias_map_matches_extract(av, extract):
