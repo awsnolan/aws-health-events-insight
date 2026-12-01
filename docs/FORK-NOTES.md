@@ -332,6 +332,12 @@ maintaining it:
   `devops-agent` were left out because they have no exact key match. Rows added by
   hand carry `source_code=user-approved`. The Lambda response lists
   `services_without_official_name`.
+- **SLA URLs are retained** in the `sla_url` column of `service_names.csv` (from
+  `services-match.txt`) for future use. The Lambda ignores the column and the
+  availability CSV does not output it. Blank where the source had none
+  (`CERTIFICATEMANAGER`, `CLOUDSHELL`, `DATAPIPELINE`) and for hand-added rows.
+  The `awswaf` entry is not in the CSV until its key is confirmed; its URL is
+  `https://aws.amazon.com/waf/sla/` (add it to the `WAF` row when approved).
 - **Calculation** is in pure functions (`month_window`, `merged_seconds`,
   `build_rows`) with no I/O. Events overlapping the month are clipped, merged per
   service and region, then rounded once to whole minutes. All times are UTC.

@@ -527,7 +527,7 @@ def _names_rows():
 
 def test_names_file_columns_and_unique_keys():
     rows = _names_rows()
-    assert rows and list(rows[0].keys()) == ["service_key", "official_name", "source_code"]
+    assert rows and list(rows[0].keys()) == ["service_key", "official_name", "source_code", "sla_url"]
     keys = [r["service_key"] for r in rows]
     assert len(keys) == len(set(keys))
 
@@ -552,6 +552,13 @@ def test_names_file_source_code_traces_back_to_the_key():
             continue
         code = r["source_code"].split(":")[0]
         assert explicit.get(code, code.upper()) == r["service_key"], r
+
+
+def test_names_file_sla_urls_are_blank_or_aws_https_links():
+    for r in _names_rows():
+        u = r["sla_url"]
+        assert u == "" or (u.startswith("https://aws.amazon.com/") and u == u.strip() and " " not in u), r
+    assert sum(1 for r in _names_rows() if r["sla_url"]) >= 70  # retained from services-match.txt
 
 
 def test_names_file_leaves_out_unconfirmed_matches():
