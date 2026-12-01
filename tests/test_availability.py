@@ -546,12 +546,17 @@ def test_names_file_values_are_clean_and_human_readable():
 
 
 def test_names_file_source_code_traces_back_to_the_key():
-    explicit = {"elasticfilesystem": "EFS", "awswaf": "WAF"}  # keys the shared file uses
+    # (source_code, service_key) pairs that are allowed to differ from "code upper-cased"
+    explicit = {
+        ("elasticfilesystem", "EFS"), ("awswaf", "WAF"),  # keys the shared file uses
+        # hand-edited rows whose source_code is the SLA identifier, not the Health code
+        ("bedrock-agentcore", "BEDROCKAGENTCORE"), ("cloud-wan", "CLOUDWAN"), ("ecs", "FARGATE"),
+    }
     for r in _names_rows():
         if r["source_code"] == "user-approved":  # added by hand, not from services-match.txt
             continue
         code = r["source_code"].split(":")[0]
-        assert explicit.get(code, code.upper()) == r["service_key"], r
+        assert code.upper() == r["service_key"] or (code, r["service_key"]) in explicit, r
 
 
 def test_names_file_sla_urls_are_blank_or_aws_https_links():
