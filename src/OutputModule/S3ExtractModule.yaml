@@ -529,10 +529,12 @@ Resources:
           WORKGROUP: primary
           REGION_SCOPE: !Ref RegionScope
           SERVICES_IN_USE_KEY: DataCollection-metadata/ReferenceOds/ServicesInUse/services_in_use.csv
+          SERVICE_NAMES_KEY: DataCollection-metadata/ReferenceOds/ServiceNames/service_names.csv
       Code:
         ZipFile: |
           import os, time, io, csv, re
           import boto3
+          from botocore.exceptions import ClientError
           from datetime import datetime, timedelta, timezone
 
           athena = boto3.client('athena')
@@ -547,6 +549,8 @@ Resources:
           TABLE = '"AwsDataCatalog"."' + DB + '"."awshealthevent"'
           TMP = 's3://' + BUCKET + '/heidi-extract-tmp/'
 
+          NAMES_KEY = os.environ.get('SERVICE_NAMES_KEY',
+              'DataCollection-metadata/ReferenceOds/ServiceNames/service_names.csv')
           MAX_MONTHS = 36
           # Services with no regional footprint (canonical keys, as from canon()).
           # Each gets a single "global" row, counting events in any region, and no
@@ -557,7 +561,7 @@ Resources:
           MONTH_RE = re.compile(r'^(\d{4})-(0[1-9]|1[0-2])$')
           FIELDS = ['month', 'service', 'service_key', 'region', 'period_minutes',
                     'minutes_impacted', 'minutes_available', 'availability_pct',
-                    'event_count', 'open_event_count', 'month_complete', 'basis']
+                    'event_count', 'open_event_count', 'month_complete', 'basis', 'name_source']
 
           # Keep ALIAS, canon() and flag_for() identical to S3ExtractFunction: both
           # outputs must treat services_in_use.csv the same way (tests enforce this).
@@ -786,7 +790,8 @@ Resources:
                           'availability_pct': ('%.4f' % (100.0 * avail / period)) if period else '',
                           'event_count': len(arns), 'open_event_count': len(open_arns),
                           'month_complete': 'Y' if complete else 'N',
-                          'basis': 'health_event_window'})
+                          'basis': 'health_event_window',
+                          'name_source': svc.get('name_source', 'reference')})
               return rows
 
           # ---- I/O ---------------------------------------------------------
@@ -827,9 +832,40 @@ Resources:
                   }
               return d
 
-          def in_scope(curated):
-              return [{'key': k, 'name': curated[k].get('service_name') or k}
-                      for k in sorted(curated) if flag_for(curated, k) == 'Y']
+          def load_names():
+              # Approved display names, matched by EXACT service_key (no case folding,
+              # no canon(), no aliasing): a key that is not listed exactly gets no name.
+              # Returns None if the file does not exist. Duplicate keys are ambiguous,
+              # so they fail the run instead of one being picked.
+              try:
+                  obj = s3.get_object(Bucket=BUCKET, Key=NAMES_KEY)
+              except ClientError as e:
+                  if e.response.get('Error', {}).get('Code') == 'NoSuchKey':
+                      return None
+                  raise
+              names = {}
+              for r in csv.DictReader(io.StringIO(obj['Body'].read().decode('utf-8'))):
+                  k = (r.get('service_key') or '').strip()
+                  n = (r.get('official_name') or '').strip()
+                  if not k or not n:
+                      continue
+                  if k in names:
+                      raise ValueError('duplicate service_key in ' + NAMES_KEY + ': ' + k)
+                  names[k] = n
+              return names
+
+          def in_scope(curated, names):
+              out = []
+              for k in sorted(curated):
+                  if flag_for(curated, k) != 'Y':
+                      continue
+                  if k in names:
+                      out.append({'key': k, 'name': names[k], 'name_source': 'curated'})
+                  else:
+                      # not approved: show the shared file's value unchanged and say so
+                      out.append({'key': k, 'name': curated[k].get('service_name') or k,
+                                  'name_source': 'reference'})
+              return out
 
           def write_csv(rows, key):
               buf = io.StringIO()
@@ -843,7 +879,8 @@ Resources:
               now = datetime.now(timezone.utc).replace(tzinfo=None)
               ts = str(int(time.time() * 1000))
               months = resolve_months(event, now)
-              services = in_scope(load_reference())
+              names = load_names()
+              services = in_scope(load_reference(), names or {})
               if not services:
                   raise Exception('No services with in_use=Y in ' + REF_KEY +
                                   '; mark in-scope services Y (ServiceUsageMode must not be off).')
@@ -880,6 +917,8 @@ Resources:
               return {'ok': True, 'run': ts, 'months': months, 'services': len(services),
                       'regions': REGION_SCOPE or ['all'], 'rows': total,
                       'skipped_events': bad,
+                      'official_names_file_found': names is not None,
+                      'services_without_official_name': sorted(x['key'] for x in services if x['name_source'] != 'curated'),
                       'services_without_rows': sorted(set(x['key'] for x in services) - keys_with_rows),
                       'global_events_for_non_global_services': odd_global[:20],
                       'unparsed_multi_service_events': unparsed[:20],

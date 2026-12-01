@@ -115,15 +115,21 @@ Set `EnableAvailabilityExtract=yes` (default `no`; `OutputMode` must include S3 
 
 | Column | Meaning |
 |---|---|
-| `month`, `service`, `service_key`, `region` | Regional services get one row per region in `RegionScope`. Global services (Route 53, CloudFront, IAM, Billing) get a single `global` row instead, counting their events whichever region Health reports. With `RegionScope` empty, regional services get one row with region `all`, where impact in any region counts. |
+| `month` | Calendar month, `YYYY-MM` (UTC). |
+| `service` | The approved official name, e.g. "Amazon Elastic Compute Cloud". |
+| `service_key` | The code used by `services_in_use.csv`, e.g. `EC2`. |
+| `region` | Regional services get one row per region in `RegionScope`. Global services (Route 53, CloudFront, IAM, Billing) get a single `global` row instead, counting their events whichever region Health reports. With `RegionScope` empty, regional services get one row with region `all`, where impact in any region counts. |
 | `period_minutes` | Minutes in the month (UTC), or minutes elapsed so far for the current month. |
 | `minutes_impacted`, `minutes_available` | Union of the event windows, clipped to the month, so overlapping events are not double counted. `minutes_available` = `period_minutes` - `minutes_impacted`. |
 | `availability_pct` | `minutes_available` / `period_minutes`, 4 decimals. |
 | `event_count`, `open_event_count` | Distinct events in the figure, and how many of them have no end time yet (counted to month end, or to now). |
 | `month_complete` | `N` for the current month (month-to-date). |
 | `basis` | Always `health_event_window`. |
+| `name_source` | `curated` if `service` comes from the approved names file; `reference` if no approved name exists and the value is taken unchanged from `services_in_use.csv` (usually the raw code). |
 
 Example: October 2026 has 44,640 minutes. A service with no events shows 44640. One with a single 34-minute event in Sydney shows 44606.
+
+Official names come from `src/ReferenceOds/ServiceNames/service_names.csv` (uploaded by the setup script to `DataCollection-metadata/ReferenceOds/ServiceNames/`). Each `service_key` is matched exactly as written, with no case folding, aliasing or prefix stripping. To add or change a name, edit that CSV and re-run the setup script (or `aws s3 sync`); no stack update is needed for names alone. A service with no row keeps its code and shows `name_source=reference`.
 
 The service list is the same `services_in_use.csv` the issue/service extract uses (`in_use=Y` only, read fresh each run, never written by this function), so a service must be listed there to appear. A global-region event on a regional service reduces each of its region rows. The set of global services is fixed in the Lambda (`GLOBAL_SERVICES`); the Lambda response lists any other service that had a global-region event so the set can be extended. Components listed as "now operating normally" in multi-service events are counted at the full event window.
 

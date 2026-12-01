@@ -196,6 +196,13 @@ section.
      `flag_for()`. The availability role has no write access to the reference key.
    - Invalid `months` input is rejected.
 
+   **Official service names (customer feedback).** The `service` column shows the
+   approved official name instead of the Health code, from a curated, exact-match
+   file (`service_names.csv`), with a `name_source` column showing `curated` or
+   `reference`. Open: services with no approved name still show their code. Add
+   rows to `service_names.csv` as names are approved; `WAF` is waiting on a yes
+   (the source file lists `awswaf`, the shared key is `WAF`).
+
    **Out of scope.** Measured availability, SLA tier or credit calculation,
    QuickSight datasets for this output, per-account availability, and
    `scheduledChange` events.

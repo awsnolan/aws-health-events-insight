@@ -320,6 +320,18 @@ maintaining it:
   response lists `global_events_for_non_global_services` so it can be extended,
   and `services_without_rows` for in-scope services with no applicable region
   (e.g. `RegionScope=global` with a regional service).
+- **Official names are curated, never inferred.** AWS Health returns only a short
+  service code, and no AWS source maps codes to display names, so
+  `src/ReferenceOds/ServiceNames/service_names.csv` is a human-approved list
+  (columns `service_key`, `official_name`, `source_code`). The Lambda matches
+  `service_key` exactly (no `canon()`, no case folding, no aliasing); duplicate
+  keys fail the run; an unlisted service keeps the shared file's value and is
+  marked `name_source=reference`. The initial rows were derived from
+  `services-match.txt` (code upper-cased with any `:global` qualifier removed;
+  `elasticfilesystem` keyed as `EFS`, the key the shared file uses). `awswaf` and
+  `devops-agent` were left out because they have no exact key match. Rows added by
+  hand carry `source_code=user-approved`. The Lambda response lists
+  `services_without_official_name`.
 - **Calculation** is in pure functions (`month_window`, `merged_seconds`,
   `build_rows`) with no I/O. Events overlapping the month are clipped, merged per
   service and region, then rounded once to whole minutes. All times are UTC.

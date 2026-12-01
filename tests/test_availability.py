@@ -7,6 +7,7 @@ Times are UTC, naive datetimes, matching the Lambda.
 """
 import csv
 import io
+import pathlib
 from datetime import datetime
 from unittest import mock
 
@@ -15,6 +16,7 @@ import pytest
 from conftest import load_inline_lambda, load_template
 
 TEMPLATE = "OutputModule/S3ExtractModule.yaml"
+SRC_DIR = pathlib.Path(__file__).resolve().parents[1] / "src"
 REF_KEY = "DataCollection-metadata/ReferenceOds/ServicesInUse/services_in_use.csv"
 
 
@@ -310,14 +312,45 @@ def _csv(rows):
     return rows
 
 
-def _run_handler(av, ref_rows, comp_rows, multi_rows, event=None, region_scope=("ap-southeast-2", "global")):
+NAMES_KEY = "DataCollection-metadata/ReferenceOds/ServiceNames/service_names.csv"
+
+
+def _no_such_key():
+    from botocore.exceptions import ClientError
+    return ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+
+
+def _names_csv(pairs):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["service_key", "official_name", "source_code"])
+    for k, n in pairs:
+        w.writerow([k, n, k.lower()])
+    return buf.getvalue()
+
+
+def _run_handler(av, ref_rows, comp_rows, multi_rows, event=None, region_scope=("ap-southeast-2", "global"),
+                 names=None, names_error=None):
+    """names: list of (service_key, official_name) or None for 'file does not exist'."""
     ref_buf = io.StringIO()
     w = csv.DictWriter(ref_buf, fieldnames=["service_key", "service_name", "in_use", "event_count", "first_seen", "last_seen"])
     w.writeheader()
     for r in ref_rows:
         w.writerow(r)
     s3 = mock.MagicMock()
-    s3.get_object.return_value = {"Body": io.BytesIO(ref_buf.getvalue().encode())}
+
+    def fake_get(Bucket, Key):
+        if Key == REF_KEY:
+            return {"Body": io.BytesIO(ref_buf.getvalue().encode())}
+        if Key == NAMES_KEY:
+            if names_error is not None:
+                raise names_error
+            if names is None:
+                raise _no_such_key()
+            return {"Body": io.BytesIO(_names_csv(names).encode())}
+        raise AssertionError("unexpected S3 read: " + Key)
+
+    s3.get_object.side_effect = fake_get
 
     def fake_fetch(sql):
         return multi_rows if "DISTINCT" in sql else comp_rows
@@ -368,7 +401,7 @@ def test_handler_writes_scoped_rows_for_in_use_services_only(av):
     assert out["services_without_rows"] == []
     # the shared scope file is only ever read
     assert all(c.kwargs["Key"].startswith("heidi-extracts/availability/") for c in s3.put_object.call_args_list)
-    assert s3.get_object.call_args.kwargs["Key"] == REF_KEY
+    assert {c.kwargs["Key"] for c in s3.get_object.call_args_list} == {REF_KEY, NAMES_KEY}
 
 
 def test_handler_default_run_writes_previous_and_current_month(av):
@@ -387,13 +420,16 @@ def test_handler_fails_clearly_without_in_scope_services(av):
 
 
 def test_handler_fails_when_reference_file_missing(av):
-    class NoSuchKey(Exception):
-        pass
+    from botocore.exceptions import ClientError
+    missing = ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
     s3 = mock.MagicMock()
-    s3.get_object.side_effect = NoSuchKey("missing")
+    s3.get_object.side_effect = lambda Bucket, Key: (_ for _ in ()).throw(missing)
     with mock.patch.object(av, "s3", s3):
-        with pytest.raises(NoSuchKey):
+        with pytest.raises(ClientError) as exc:
             av.handler({"months": ["2026-10"]}, None)
+    # names file is optional, so the failure that stops the run is the scope file
+    assert s3.get_object.call_args_list[-1].kwargs["Key"] == REF_KEY
+    assert exc.value.response["Error"]["Code"] == "NoSuchKey"
 
 
 def test_handler_reports_in_scope_services_that_get_no_rows(av):
@@ -415,6 +451,118 @@ def test_handler_lists_global_events_on_services_not_treated_as_global(av):
     assert out["global_events_for_non_global_services"] == ["SQS"]
     row = _written(s3)["heidi-extracts/availability/month=2026-10/latest/availability.csv"][0]
     assert row["minutes_impacted"] == "10"  # still reduces the regional row
+
+
+# --- official display names: exact match only, visible provenance ---------------
+
+def _latest(s3):
+    return _written(s3)["heidi-extracts/availability/month=2026-10/latest/availability.csv"]
+
+
+def test_official_name_replaces_the_code_and_the_key_is_unchanged(av):
+    ref = [{"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
+    out, s3 = _run_handler(av, ref, [], [], names=[("SQS", "Amazon Simple Queue Service")])
+    row = _latest(s3)[0]
+    assert (row["service"], row["service_key"], row["name_source"]) == ("Amazon Simple Queue Service", "SQS", "curated")
+    assert out["official_names_file_found"] is True and out["services_without_official_name"] == []
+
+
+def test_service_without_an_approved_name_keeps_the_reference_value_and_says_so(av):
+    ref = [{"service_key": "SQS", "service_name": "SQS", "in_use": "Y"},
+           {"service_key": "STS", "service_name": "STS", "in_use": "Y"}]
+    out, s3 = _run_handler(av, ref, [], [], names=[("SQS", "Amazon Simple Queue Service")])
+    rows = {r["service_key"]: r for r in _latest(s3)}
+    assert (rows["STS"]["service"], rows["STS"]["name_source"]) == ("STS", "reference")
+    assert rows["SQS"]["name_source"] == "curated"
+    assert out["services_without_official_name"] == ["STS"]
+
+
+def test_names_are_matched_exactly_never_by_case_alias_or_prefix(av):
+    ref = [{"service_key": "WAF", "service_name": "WAF", "in_use": "Y"},
+           {"service_key": "SQS", "service_name": "SQS", "in_use": "Y"},
+           {"service_key": "EFS", "service_name": "ELASTICFILESYSTEM", "in_use": "Y"}]
+    # near misses: AWSWAF (prefix), sqs (case), ELASTICFILESYSTEM (alias of EFS), " SQS" is trimmed only
+    names = [("AWSWAF", "AWS WAF"), ("sqs", "lower case"), ("ELASTICFILESYSTEM", "Amazon Elastic File System")]
+    out, s3 = _run_handler(av, ref, [], [], names=names)
+    assert all(r["name_source"] == "reference" for r in _latest(s3))
+    assert out["services_without_official_name"] == ["EFS", "SQS", "WAF"]
+
+
+def test_missing_names_file_does_not_stop_the_run_and_is_reported(av):
+    ref = [{"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
+    out, s3 = _run_handler(av, ref, [], [], names=None)
+    assert out["ok"] is True and out["official_names_file_found"] is False
+    assert _latest(s3)[0]["name_source"] == "reference"
+
+
+def test_duplicate_key_in_names_file_fails_the_run(av):
+    ref = [{"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
+    with pytest.raises(ValueError, match="duplicate service_key"):
+        _run_handler(av, ref, [], [], names=[("SQS", "Amazon Simple Queue Service"), ("SQS", "Something Else")])
+
+
+def test_other_s3_errors_reading_names_are_not_swallowed(av):
+    from botocore.exceptions import ClientError
+    ref = [{"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
+    err = ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "GetObject")
+    with pytest.raises(ClientError):
+        _run_handler(av, ref, [], [], names_error=err)
+
+
+def test_blank_approved_names_are_ignored(av):
+    ref = [{"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
+    out, s3 = _run_handler(av, ref, [], [], names=[("SQS", "   ")])
+    assert _latest(s3)[0]["name_source"] == "reference"
+
+
+# --- the committed names file ---------------------------------------------------
+
+NAMES_FILE = SRC_DIR / "ReferenceOds" / "ServiceNames" / "service_names.csv"
+
+
+def _names_rows():
+    with open(NAMES_FILE, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def test_names_file_columns_and_unique_keys():
+    rows = _names_rows()
+    assert rows and list(rows[0].keys()) == ["service_key", "official_name", "source_code"]
+    keys = [r["service_key"] for r in rows]
+    assert len(keys) == len(set(keys))
+
+
+def test_names_file_keys_are_in_the_shared_normalised_form(av):
+    for r in _names_rows():
+        k = r["service_key"]
+        assert k == k.strip() and k == av.canon(k), k  # same form as services_in_use.csv keys
+
+
+def test_names_file_values_are_clean_and_human_readable():
+    for r in _names_rows():
+        n = r["official_name"]
+        assert n and n == n.strip() and "  " not in n and "\t" not in n, r
+        assert n.upper() != r["service_key"], r  # a name that is just the code is not an approved name
+
+
+def test_names_file_source_code_traces_back_to_the_key():
+    explicit = {"elasticfilesystem": "EFS"}
+    for r in _names_rows():
+        if r["source_code"] == "user-approved":  # added by hand, not from services-match.txt
+            continue
+        code = r["source_code"].split(":")[0]
+        assert explicit.get(code, code.upper()) == r["service_key"], r
+
+
+def test_names_file_leaves_out_unconfirmed_matches():
+    keys = {r["service_key"] for r in _names_rows()}
+    assert "AWSWAF" not in keys and "DEVOPS-AGENT" not in keys and "DEVOPSAGENT" not in keys
+
+
+def test_names_key_in_template_matches_the_synced_path():
+    t = load_template(TEMPLATE)["Resources"]
+    key = _env(t["AvailabilityFunction"])["SERVICE_NAMES_KEY"]
+    assert key == "DataCollection-metadata/" + NAMES_FILE.relative_to(SRC_DIR).as_posix()
 
 
 # --- parity with the issue/service extract: one scope file, one set of rules ---
