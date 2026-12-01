@@ -546,7 +546,7 @@ def test_names_file_values_are_clean_and_human_readable():
 
 
 def test_names_file_source_code_traces_back_to_the_key():
-    explicit = {"elasticfilesystem": "EFS"}
+    explicit = {"elasticfilesystem": "EFS", "awswaf": "WAF"}  # keys the shared file uses
     for r in _names_rows():
         if r["source_code"] == "user-approved":  # added by hand, not from services-match.txt
             continue
