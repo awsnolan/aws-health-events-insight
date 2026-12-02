@@ -51,6 +51,19 @@ section.
    - Apply the neutral vocabulary from item 3.
 
 5. **Monthly service-availability CSV (minutes available per in-scope service).**
+   Validation log: October 2026 first showed Route 53 at 0 minutes available.
+   Cause: two `MULTIPLE_SERVICES` events reported in `me-central-1` and
+   `me-south-1` (open since March) list Route 53, and the global row counted
+   events from any region. Fixed so global services count only events Health
+   reports as `global`; August to November re-run and all show Route 53 at full
+   minutes. The excluded events are listed in the response under
+   `global_service_events_in_other_regions_not_counted`.
+
+   **Open decision: events that stay open.** Those two events have been open for
+   about 8 months, so an open event is not evidence of continuing impact. Today an
+   open event on a tracked regional service runs to month end. Recommended: leave
+   `minutes_impacted` blank and mark the row `needs review`. Not yet decided.
+
    Status: **deployed; Athena query validated.** Deployed with
    `EnableAvailabilityExtract=yes` via OneClickSetup. First run wrote 2026-10 and
    2026-11 for 112 in-scope services (224 rows, one per service per month), with
