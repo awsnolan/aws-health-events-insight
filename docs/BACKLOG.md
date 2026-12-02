@@ -59,10 +59,12 @@ section.
    minutes. The excluded events are listed in the response under
    `global_service_events_in_other_regions_not_counted`.
 
-   **Open decision: events that stay open.** Those two events have been open for
-   about 8 months, so an open event is not evidence of continuing impact. Today an
-   open event on a tracked regional service runs to month end. Recommended: leave
-   `minutes_impacted` blank and mark the row `needs review`. Not yet decided.
+   **Decision: events that stay open (confirmed).** An open event counts as
+   continuous impact, to the end of the month (or to now for the current month),
+   and is flagged in `open_event_count`. Caveat for readers: Health can leave an
+   event open long after impact ends (two `MULTIPLE_SERVICES` events were open
+   about 8 months), so a row with `open_event_count` above 0 should be checked
+   against the event before it is used.
 
    Status: **deployed; Athena query validated.** Deployed with
    `EnableAvailabilityExtract=yes` via OneClickSetup. First run wrote 2026-10 and
