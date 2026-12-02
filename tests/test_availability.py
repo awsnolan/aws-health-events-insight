@@ -164,14 +164,33 @@ def test_global_service_gets_one_global_row_and_no_regional_rows(av):
     assert rows[0]["minutes_available"] == 44640
 
 
-def test_global_service_row_counts_events_whatever_region_health_reports(av):
+def test_global_service_row_counts_only_events_health_reports_as_global(av):
     events = [
         ev(av, "ROUTE53", "global", dt(2026, 10, 5, 0, 0), dt(2026, 10, 5, 0, 10), "a"),
-        ev(av, "ROUTE53", "us-east-1", dt(2026, 10, 6, 0, 0), dt(2026, 10, 6, 0, 5), "b"),
+        # a regional event that merely lists the service (open since March, like the real data)
+        ev(av, "ROUTE53", "me-central-1", dt(2026, 3, 1), None, "b"),
+        ev(av, "ROUTE53", "us-east-1", dt(2026, 10, 6, 0, 0), dt(2026, 10, 6, 0, 5), "c"),
     ]
     rows = av.build_rows("2026-10", [ROUTE53, CLOUDFRONT], ["ap-southeast-2"], events, NOW)
-    assert one(rows, "ROUTE53", "global")["minutes_impacted"] == 15
+    r53 = one(rows, "ROUTE53", "global")
+    assert (r53["minutes_impacted"], r53["event_count"], r53["open_event_count"]) == (10, 1, 0)
     assert one(rows, "CLOUDFRONT", "global")["minutes_impacted"] == 0
+
+
+def test_handler_lists_global_service_events_it_did_not_count(av):
+    ref = [{"service_key": "ROUTE53", "service_name": "Route 53", "in_use": "Y"},
+           {"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
+    comp = [{"service": "Route 53", "service_status": "affected", "region": "me-central-1", "event_arn": "x",
+             "start_time": "2026-03-01 23:51:25.000", "end_time": ""},
+            {"service": "Route 53", "service_status": "affected", "region": "me-south-1", "event_arn": "y",
+             "start_time": "2026-03-02 16:56:27.000", "end_time": ""},
+            {"service": "SQS", "service_status": "single", "region": "me-south-1", "event_arn": "z",
+             "start_time": "2026-03-02 16:56:27.000", "end_time": ""}]
+    out, s3 = _run_handler(av, ref, comp, [])
+    assert out["global_service_events_in_other_regions_not_counted"] == ["ROUTE53:me-central-1", "ROUTE53:me-south-1"]
+    rows = {r["service_key"]: r for r in _latest(s3)}
+    assert rows["ROUTE53"]["minutes_available"] == "44640" and rows["ROUTE53"]["open_event_count"] == "0"
+    assert rows["SQS"]["minutes_available"] == "44640"  # ap-southeast-2 row ignores a me-south-1 event
 
 
 def test_global_service_row_exists_even_when_region_scope_omits_global(av):
@@ -582,7 +601,7 @@ def test_names_key_in_template_matches_the_synced_path():
 def test_detail_is_off_by_default_and_lists_counted_events_when_asked(av):
     ref = [{"service_key": "ROUTE53", "service_name": "Route 53", "in_use": "Y"},
            {"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
-    comp = [{"service": "Route 53", "service_status": "single", "region": "us-east-1", "event_arn": "arn:open",
+    comp = [{"service": "Route 53", "service_status": "single", "region": "global", "event_arn": "arn:open",
              "start_time": "2026-10-01 00:00:00.000", "end_time": ""},
             {"service": "SQS", "service_status": "single", "region": "ap-southeast-2", "event_arn": "arn:closed",
              "start_time": "2026-10-07 03:00:00.000", "end_time": "2026-10-07 03:34:00.000"}]
@@ -593,7 +612,7 @@ def test_detail_is_off_by_default_and_lists_counted_events_when_asked(av):
     by = {(d["service_key"], d["event_arn"]): d for d in out["detail_events"]}
     assert by[("ROUTE53", "arn:open")] == {
         "month": "2026-10", "service_key": "ROUTE53", "region": "global", "event_arn": "arn:open",
-        "event_region": "us-east-1", "start_utc": "2026-10-01 00:00:00", "end_utc": "open"}
+        "event_region": "global", "start_utc": "2026-10-01 00:00:00", "end_utc": "open"}
     assert by[("SQS", "arn:closed")]["end_utc"] == "2026-10-07 03:34:00"
     # diagnostics never leak into the CSV
     assert "_events" not in _latest(s3)[0]

@@ -124,7 +124,7 @@ section.
    1. *Grain:* one row per in-scope service per region in `RegionScope` for
       regional services. Global services (Route 53, CloudFront, IAM, Billing;
       `GLOBAL_SERVICES` in the Lambda) get a single `global` row instead, counting
-      their events in any region, and no regional rows. A regional service never
+      only events Health reports as `global`, and no regional rows. A regional service never
       gets a `global` row; a global-region event on one reduces each of its
       region rows. If `RegionScope` is empty, regional services get one `all` row
       where impact in any region counts. (An earlier build gave every service a

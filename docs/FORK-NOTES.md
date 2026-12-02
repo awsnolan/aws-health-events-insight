@@ -315,7 +315,11 @@ maintaining it:
   function's; `tests/test_availability.py` fails if they drift or if the
   `SERVICES_IN_USE_KEY` values differ.
 - **Global services** (`GLOBAL_SERVICES`: Route 53, CloudFront, IAM, Billing) get
-  one `global` row and no regional rows. All other services get regional rows
+  one `global` row and no regional rows. That row counts only events Health
+  reports with region `global`. An earlier build counted any region, which put
+  open `MULTIPLE_SERVICES` events from `me-central-1` and `me-south-1` on the
+  Route 53 row (44,640 minutes impacted for October). Such events are listed in
+  `global_service_events_in_other_regions_not_counted` instead. All other services get regional rows
   only, never a `global` row. The set is short and tool-maintained; the Lambda
   response lists `global_events_for_non_global_services` so it can be extended,
   and `services_without_rows` for in-scope services with no applicable region

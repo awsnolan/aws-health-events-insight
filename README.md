@@ -118,7 +118,7 @@ Set `EnableAvailabilityExtract=yes` (default `no`; `OutputMode` must include S3 
 | `month` | Calendar month, `YYYY-MM` (UTC). |
 | `service` | The approved official name, e.g. "Amazon Elastic Compute Cloud". |
 | `service_key` | The code used by `services_in_use.csv`, e.g. `EC2`. |
-| `region` | Regional services get one row per region in `RegionScope`. Global services (Route 53, CloudFront, IAM, Billing) get a single `global` row instead, counting their events whichever region Health reports. With `RegionScope` empty, regional services get one row with region `all`, where impact in any region counts. |
+| `region` | Regional services get one row per region in `RegionScope`. Global services (Route 53, CloudFront, IAM, Billing) get a single `global` row instead, counting only events Health reports with region `global`. Events for these services reported in a regional scope (for example a multi-service event in `me-central-1` that lists Route 53) are not counted; the Lambda response lists them under `global_service_events_in_other_regions_not_counted`. With `RegionScope` empty, regional services get one row with region `all`, where impact in any region counts. |
 | `period_minutes` | Minutes in the month (UTC), or minutes elapsed so far for the current month. |
 | `minutes_impacted`, `minutes_available` | Union of the event windows, clipped to the month, so overlapping events are not double counted. `minutes_available` = `period_minutes` - `minutes_impacted`. |
 | `availability_pct` | `minutes_available` / `period_minutes`, 4 decimals. |

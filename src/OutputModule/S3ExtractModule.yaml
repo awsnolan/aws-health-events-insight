@@ -554,8 +554,8 @@ Resources:
           MAX_MONTHS = 36
           MAX_DETAIL = 200
           # Services with no regional footprint (canonical keys, as from canon()).
-          # Each gets a single "global" row, counting events in any region, and no
-          # per-region rows. Every other service gets per-region rows only.
+          # Each gets a single "global" row, counting only events Health reports with
+          # region "global", and no per-region rows. Every other service gets per-region rows only.
           # Tool-maintained and deliberately short: extend it when the response
           # lists a service under global_events_for_non_global_services.
           GLOBAL_SERVICES = frozenset(['ROUTE53', 'CLOUDFRONT', 'IAM', 'BILLING'])
@@ -772,7 +772,12 @@ Resources:
                   for region in row_regions_for(svc, regions):
                       ivals, arns, open_arns, counted = [], set(), set(), {}
                       for e in by_key.get(svc['key'], []):
-                          if not is_global and not region_match(region, e['region']):
+                          if is_global:
+                              # only events Health reports as global; a regional event that
+                              # lists the service (e.g. me-central-1) is not global impact
+                              if e['region'] != 'global':
+                                  continue
+                          elif not region_match(region, e['region']):
                               continue
                           s = max(e['start'], w_start)
                           en = min(e['end'] if e['end'] is not None else eff_end, eff_end)
@@ -915,6 +920,12 @@ Resources:
               if unparsed:
                   print('UNPARSED MULTIPLE_SERVICES EVENTS (' + str(len(unparsed)) + '): ' + ', '.join(unparsed[:20]))
 
+              # Events for global services that Health reports in a regional scope are not
+              # counted on the global row; list them (service:region) so they are visible.
+              in_scope_keys = set(x['key'] for x in services)
+              other_region = sorted(set(e['key'] + ':' + e['region'] for e in events
+                                        if e['key'] in GLOBAL_SERVICES and e['key'] in in_scope_keys
+                                        and e['region'] != 'global'))
               # Global-region events on services not in GLOBAL_SERVICES still reduce that
               # service's regional rows; list them so the set can be extended.
               odd_global = sorted(set(e['key'] for e in events
@@ -941,6 +952,7 @@ Resources:
                       'services_without_official_name': sorted(x['key'] for x in services if x['name_source'] != 'curated'),
                       'services_without_rows': sorted(set(x['key'] for x in services) - keys_with_rows),
                       'global_events_for_non_global_services': odd_global[:20],
+                      'global_service_events_in_other_regions_not_counted': other_region[:50],
                       'unparsed_multi_service_events': unparsed[:20],
                       'unparsed_multi_service_event_count': len(unparsed)}
               if detail:
