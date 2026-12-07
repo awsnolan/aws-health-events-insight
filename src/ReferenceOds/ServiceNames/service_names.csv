@@ -75,6 +75,7 @@
 "SWF","Amazon Simple Workflow Service","swf","https://aws.amazon.com/swf/sla/"
 "TIMESTREAM","Amazon Timestream","timestream","https://aws.amazon.com/timestream/sla/"
 "TRAFFICMIRRORING","Amazon VPC Traffic Mirroring","trafficmirroring","https://aws.amazon.com/vpc/traffic-mirroring-sla/"
+"TRANSCRIBE","Amazon Transcribe","user-approved","https://aws.amazon.com/ai/services/language-sla/"
 "TRANSFER","AWS Transfer Family","transfer","https://aws.amazon.com/transfer/sla/"
 "TRANSITGATEWAY","AWS Transit Gateway","transitgateway","https://aws.amazon.com/transit-gateway/sla/"
 "VPC","Amazon Virtual Private Cloud","vpc","https://aws.amazon.com/vpc/sla/"

@@ -66,6 +66,15 @@ section.
    about 8 months), so a row with `open_event_count` above 0 should be checked
    against the event before it is used.
 
+   **Finding: services missing from the availability CSV.** The scope file
+   (`services_in_use.csv`) is built from services seen in Health events, so an SLA
+   service with no events (AppFlow, Kendra, Location, Timestream, DataZone) had no
+   row and so no availability row, and Macie, EFS and Transcribe were set to `N`.
+   Fixed by adding/flipping them in the live file (and a Transcribe row in
+   `service_names.csv`, SLA URL shared with Polly). Open: make the Lambda list names-file
+   services that have no scope row, so this shows up in the run response; Comprehend
+   needs its Health service code.
+
    Status: **deployed; Athena query validated.** Deployed with
    `EnableAvailabilityExtract=yes` via OneClickSetup. First run wrote 2026-10 and
    2026-11 for 112 in-scope services (224 rows, one per service per month), with
