@@ -17,6 +17,7 @@
 "CODECOMMIT","AWS CodeCommit","codecommit","https://aws.amazon.com/codecommit/sla/"
 "CODEPIPELINE","AWS CodePipeline","codepipeline","https://aws.amazon.com/codepipeline/sla/"
 "COGNITO","Amazon Cognito","cognito","https://aws.amazon.com/cognito/sla/"
+"COMPREHEND","Amazon Comprehend","user-approved","https://aws.amazon.com/ai/services/language-sla/"
 "CONFIG","AWS Config","config","https://aws.amazon.com/config/sla/"
 "DATAZONE","Amazon DataZone","datazone","https://aws.amazon.com/datazone/sla/"
 "DIRECTCONNECT","AWS Direct Connect","directconnect","https://aws.amazon.com/directconnect/sla/"
