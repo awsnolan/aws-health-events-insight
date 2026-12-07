@@ -363,6 +363,14 @@ Resources:
                   o['count'] += 1
                   arn_comp.setdefault(r.get('event_arn', ''), set()).add(k)
 
+              # A service seen for the first time is added to the scope file as in_use=N
+              # (out of scope until an operator reviews it), and is listed in
+              # new_services.csv. Services already in the file, including blank
+              # (unreviewed) ones, keep whatever the operator set.
+              new = sorted(k for k in observed if k not in curated)
+              for k in new:
+                  curated[k] = {'in_use': 'N', 'service_name': observed[k]['name'], 'first_seen': ts}
+
               # Flag issue rows. Account-specific events are inherently "used".
               for r in issue_rows:
                   if (r.get('scope') or '') != 'PUBLIC':
@@ -400,7 +408,6 @@ Resources:
                   service_rows = [r for r in service_rows if r.get('service_in_use') == 'Y']
 
               # New-service detection + reference merge (carry forward operator decisions).
-              new = sorted(k for k in observed if k not in curated)
               merged = []
               for k in sorted(set(curated) | set(observed)):
                   cur = curated.get(k, {})
@@ -752,9 +759,23 @@ Resources:
               return row_region == 'all' or event_region == row_region or event_region == 'global'
 
           def row_regions_for(svc, regions):
+              # regions is the RegionScope list; empty means every region is in scope.
               if svc['key'] in GLOBAL_SERVICES:
-                  return ['global']
+                  return ['global'] if (not regions or 'global' in regions) else []
               return [r for r in regions if r != 'global'] if regions else ['all']
+
+          def apply_region_scope(events, regions):
+              # Drop events whose region is not in RegionScope (empty scope keeps all).
+              # Returns (kept, {dropped_region: number of distinct events dropped}).
+              if not regions:
+                  return events, {}
+              kept, dropped = [], {}
+              for e in events:
+                  if e['region'] in regions:
+                      kept.append(e)
+                  else:
+                      dropped.setdefault(e['region'], set()).add(e['arn'])
+              return kept, {r: len(a) for r, a in sorted(dropped.items())}
 
           def build_rows(month, services, regions, events, now):
               w_start, w_end = month_window(month)
@@ -911,6 +932,7 @@ Resources:
               span_end = month_window(months[-1])[1]
               comp_rows = fetch(events_sql(span_start, span_end))
               events, bad = prepare_events(comp_rows)
+              events, dropped_by_region = apply_region_scope(events, REGION_SCOPE)
 
               # Multi-service events whose affected/recovered lists did not parse
               # contribute nothing above; surface them so the gap is visible.
@@ -948,6 +970,7 @@ Resources:
               result = {'ok': True, 'run': ts, 'months': months, 'services': len(services),
                       'regions': REGION_SCOPE or ['all'], 'rows': total,
                       'skipped_events': bad,
+                      'events_dropped_by_region_scope': dropped_by_region,
                       'official_names_file_found': names is not None,
                       'services_without_official_name': sorted(x['key'] for x in services if x['name_source'] != 'curated'),
                       'services_without_rows': sorted(set(x['key'] for x in services) - keys_with_rows),

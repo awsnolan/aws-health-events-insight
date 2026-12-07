@@ -75,6 +75,12 @@ section.
    services that have no scope row, so this shows up in the run response; Comprehend
    needs its Health service code.
 
+   **Decisions (confirmed later).** New services seen in events are added to the
+   scope file as `in_use=N`. `RegionScope` is observed by the availability output:
+   events from regions not listed are dropped (counts reported), and a global
+   service has no row unless `global` is listed. `services-match.txt` is not
+   tracked (gitignored).
+
    Status: **deployed; Athena query validated.** Deployed with
    `EnableAvailabilityExtract=yes` via OneClickSetup. First run wrote 2026-10 and
    2026-11 for 112 in-scope services (224 rows, one per service per month), with

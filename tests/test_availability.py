@@ -171,32 +171,63 @@ def test_global_service_row_counts_only_events_health_reports_as_global(av):
         ev(av, "ROUTE53", "me-central-1", dt(2026, 3, 1), None, "b"),
         ev(av, "ROUTE53", "us-east-1", dt(2026, 10, 6, 0, 0), dt(2026, 10, 6, 0, 5), "c"),
     ]
-    rows = av.build_rows("2026-10", [ROUTE53, CLOUDFRONT], ["ap-southeast-2"], events, NOW)
+    rows = av.build_rows("2026-10", [ROUTE53, CLOUDFRONT], ["ap-southeast-2", "global"], events, NOW)
     r53 = one(rows, "ROUTE53", "global")
     assert (r53["minutes_impacted"], r53["event_count"], r53["open_event_count"]) == (10, 1, 0)
     assert one(rows, "CLOUDFRONT", "global")["minutes_impacted"] == 0
 
 
-def test_handler_lists_global_service_events_it_did_not_count(av):
-    ref = [{"service_key": "ROUTE53", "service_name": "Route 53", "in_use": "Y"},
-           {"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
-    comp = [{"service": "Route 53", "service_status": "affected", "region": "me-central-1", "event_arn": "x",
-             "start_time": "2026-03-01 23:51:25.000", "end_time": ""},
-            {"service": "Route 53", "service_status": "affected", "region": "me-south-1", "event_arn": "y",
-             "start_time": "2026-03-02 16:56:27.000", "end_time": ""},
-            {"service": "SQS", "service_status": "single", "region": "me-south-1", "event_arn": "z",
-             "start_time": "2026-03-02 16:56:27.000", "end_time": ""}]
-    out, s3 = _run_handler(av, ref, comp, [])
-    assert out["global_service_events_in_other_regions_not_counted"] == ["ROUTE53:me-central-1", "ROUTE53:me-south-1"]
+ME_EVENTS = [
+    {"service": "Route 53", "service_status": "affected", "region": "me-central-1", "event_arn": "x",
+     "start_time": "2026-03-01 23:51:25.000", "end_time": ""},
+    {"service": "Route 53", "service_status": "affected", "region": "me-south-1", "event_arn": "y",
+     "start_time": "2026-03-02 16:56:27.000", "end_time": ""},
+    {"service": "SQS", "service_status": "single", "region": "me-south-1", "event_arn": "z",
+     "start_time": "2026-03-02 16:56:27.000", "end_time": ""}]
+ROUTE53_SQS_REF = [{"service_key": "ROUTE53", "service_name": "Route 53", "in_use": "Y"},
+                   {"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
+
+
+def test_events_from_regions_outside_region_scope_are_dropped(av):
+    out, s3 = _run_handler(av, ROUTE53_SQS_REF, ME_EVENTS, [])
+    assert out["events_dropped_by_region_scope"] == {"me-central-1": 1, "me-south-1": 2}
+    assert out["global_service_events_in_other_regions_not_counted"] == []
     rows = {r["service_key"]: r for r in _latest(s3)}
     assert rows["ROUTE53"]["minutes_available"] == "44640" and rows["ROUTE53"]["open_event_count"] == "0"
-    assert rows["SQS"]["minutes_available"] == "44640"  # ap-southeast-2 row ignores a me-south-1 event
+    assert rows["SQS"]["minutes_available"] == "44640" and rows["SQS"]["event_count"] == "0"
 
 
-def test_global_service_row_exists_even_when_region_scope_omits_global(av):
-    for scope in (["ap-southeast-2"], []):
-        rows = av.build_rows("2026-10", [ROUTE53], scope, [], NOW)
-        assert [r["region"] for r in rows] == ["global"]
+def test_with_empty_region_scope_nothing_is_dropped_and_excluded_global_events_are_listed(av):
+    out, s3 = _run_handler(av, ROUTE53_SQS_REF, ME_EVENTS, [], region_scope=())
+    assert out["events_dropped_by_region_scope"] == {}
+    assert out["global_service_events_in_other_regions_not_counted"] == ["ROUTE53:me-central-1", "ROUTE53:me-south-1"]
+    rows = {r["service_key"]: r for r in _latest(s3)}
+    assert rows["ROUTE53"]["region"] == "global" and rows["ROUTE53"]["minutes_impacted"] == "0"
+    assert rows["SQS"]["region"] == "all" and rows["SQS"]["open_event_count"] == "1"
+
+
+def test_global_region_events_are_dropped_too_when_global_is_not_in_scope(av):
+    comp = [{"service": "SQS", "service_status": "single", "region": "global", "event_arn": "g",
+             "start_time": "2026-10-07 03:00:00.000", "end_time": "2026-10-07 03:10:00.000"}]
+    out, s3 = _run_handler(av, ROUTE53_SQS_REF, comp, [], region_scope=("ap-southeast-2",))
+    assert out["events_dropped_by_region_scope"] == {"global": 1}
+    rows = {r["service_key"]: r for r in _latest(s3)}
+    assert "ROUTE53" not in rows and out["services_without_rows"] == ["ROUTE53"]
+    assert rows["SQS"]["minutes_impacted"] == "0"
+
+
+def test_apply_region_scope_keeps_in_scope_regions_only(av):
+    evs = [ev(av, "SQS", r, dt(2026, 10, 1), dt(2026, 10, 2), "a" + r) for r in ("ap-southeast-2", "global", "us-east-1")]
+    kept, dropped = av.apply_region_scope(evs, ["ap-southeast-2", "global"])
+    assert [e["region"] for e in kept] == ["ap-southeast-2", "global"] and dropped == {"us-east-1": 1}
+    assert av.apply_region_scope(evs, []) == (evs, {})
+
+
+def test_global_service_has_a_row_only_when_global_is_in_region_scope(av):
+    assert [r["region"] for r in av.build_rows("2026-10", [ROUTE53], [], [], NOW)] == ["global"]
+    assert [r["region"] for r in av.build_rows("2026-10", [ROUTE53], ["ap-southeast-2", "global"], [], NOW)] == ["global"]
+    # global is not an in-scope region, so a global service is out of scope: no row
+    assert av.build_rows("2026-10", [ROUTE53], ["ap-southeast-2"], [], NOW) == []
 
 
 def test_global_services_are_keyed_the_way_canon_keys_them(av):
@@ -622,6 +653,76 @@ def test_detail_must_be_a_boolean(av):
     ref = [{"service_key": "SQS", "service_name": "SQS", "in_use": "Y"}]
     with pytest.raises(ValueError):
         _run_handler(av, ref, [], [], event={"months": ["2026-10"], "detail": "yes"})
+
+
+# --- new services arrive as in_use=N (issue/service extract) --------------------
+
+REF_FIELDS = ["service_key", "service_name", "in_use", "event_count", "first_seen", "last_seen"]
+
+
+def _run_extract(mode, ref_rows, issue_rows, service_rows):
+    module, _ = load_inline_lambda(TEMPLATE, "S3ExtractFunction", env={"SERVICE_USAGE_MODE": mode, "FORMAT": "CSV"})
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=REF_FIELDS)
+    w.writeheader()
+    for r in ref_rows:
+        w.writerow(r)
+    s3 = mock.MagicMock()
+    s3.get_object.return_value = {"Body": io.BytesIO(buf.getvalue().encode())}
+    fetch = mock.MagicMock(side_effect=lambda sql: service_rows if "affected_blob" in sql else issue_rows)
+    with mock.patch.object(module, "s3", s3), mock.patch.object(module, "fetch", fetch):
+        out = module.handler({}, None)
+    files = {c.kwargs["Key"]: list(csv.DictReader(io.StringIO(c.kwargs["Body"].decode())))
+             for c in s3.put_object.call_args_list}
+    return out, files
+
+
+def _svc_row(service, arn="a1"):
+    return {"service": service, "service_status": "single", "region": "ap-southeast-2", "scope": "PUBLIC",
+            "start_time": "2026-10-01 00:00:00.000", "end_time": "2026-10-01 01:00:00.000", "service_raw": service,
+            "event_type_code": "X", "event_arn": arn, "affected_account": "111111111111"}
+
+
+def _issue_row(service, arn="a1"):
+    return {"service": service, "region": "ap-southeast-2", "scope": "PUBLIC", "event_arn": arn,
+            "start_time": "2026-10-01 00:00:00.000", "end_time": "2026-10-01 01:00:00.000"}
+
+
+EXISTING = [
+    {"service_key": "SQS", "service_name": "SQS", "in_use": "Y", "event_count": "0", "first_seen": "1", "last_seen": "1"},
+    {"service_key": "S3", "service_name": "S3", "in_use": "", "event_count": "0", "first_seen": "1", "last_seen": "1"}]
+
+
+def _first(files, prefix):
+    return files[[k for k in files if k.startswith(prefix)][0]]
+
+
+def test_a_new_service_is_added_to_the_scope_file_as_n_and_reported():
+    out, files = _run_extract("flag", EXISTING, [_issue_row("NEWSVC")], [_svc_row("NEWSVC")])
+    ref = {r["service_key"]: r for r in files[REF_KEY]}
+    assert ref["NEWSVC"]["in_use"] == "N"
+    assert ref["SQS"]["in_use"] == "Y" and ref["S3"]["in_use"] == ""  # operator decisions untouched
+    assert out["new_services"] == ["NEWSVC"]
+    review = files["heidi-extracts/service-review/latest/new_services.csv"]
+    assert [r["service_key"] for r in review] == ["NEWSVC"] and review[0]["in_use"] == "N"
+    assert _first(files, "heidi-extracts/issue/latest")[0]["service_in_use"] == "N"
+
+
+def test_a_service_already_in_the_file_is_not_changed_or_reported_as_new():
+    existing = EXISTING + [{"service_key": "NEWSVC", "service_name": "NEWSVC", "in_use": "N",
+                            "event_count": "1", "first_seen": "5", "last_seen": "5"}]
+    out, files = _run_extract("flag", existing, [_issue_row("SQS")],
+                              [_svc_row("SQS"), _svc_row("NEWSVC", "a2"), _svc_row("S3", "a3")])
+    ref = {r["service_key"]: r for r in files[REF_KEY]}
+    assert out["new_services"] == []
+    assert ref["NEWSVC"]["in_use"] == "N" and ref["S3"]["in_use"] == "" and ref["SQS"]["in_use"] == "Y"
+
+
+def test_filter_mode_drops_a_brand_new_service_because_it_starts_as_n():
+    out, files = _run_extract("filter", EXISTING, [_issue_row("NEWSVC"), _issue_row("SQS", "a2")],
+                              [_svc_row("NEWSVC"), _svc_row("SQS", "a2")])
+    assert [r["service"] for r in _first(files, "heidi-extracts/service/latest")] == ["SQS"]
+    assert {r["service_key"]: r for r in files[REF_KEY]}["NEWSVC"]["in_use"] == "N"
 
 
 # --- parity with the issue/service extract: one scope file, one set of rules ---

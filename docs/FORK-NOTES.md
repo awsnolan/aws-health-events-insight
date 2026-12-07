@@ -272,14 +272,16 @@ How the name-matching problem is solved:
 - **Alias map** (tool-maintained, in the Lambda) bridges the long marketing
   names from `MULTIPLE_SERVICES` free text onto the short codes
   (`Elastic Compute Cloud` → `EC2`). Incomplete by design.
-- **Fail-open + new-service detection.** Anything not yet classified is kept and
-  flagged `UNREVIEWED`, never silently hidden. Each run lists services it has
-  not seen classified before in
-  `heidi-extracts/service-review/latest/new_services.csv` (and in the Lambda
-  response / CloudWatch log), and refreshes
-  `.../services_observed.csv`. The curated `services_in_use.csv` carries the
-  operator's decisions forward and auto-appends new services with a blank
-  `in_use` for them to review.
+- **New-service detection (new services start as `N`).** A service seen for the
+  first time is appended to `services_in_use.csv` with `in_use=N`, so it is out of
+  scope for the availability CSV until an operator sets it to `Y`. Each run lists
+  such services in `heidi-extracts/service-review/latest/new_services.csv` (and in
+  the Lambda response / CloudWatch log) and refreshes `.../services_observed.csv`.
+  Services already in the file, including rows an operator left blank (shown as
+  `UNREVIEWED`), are never changed. This replaced an earlier fail-open design that
+  kept new services flagged `UNREVIEWED`; the consequence is that in `filter` mode
+  a brand-new service is dropped from the extract until reviewed. A service that
+  has an SLA but has never appeared in an event has no row until someone adds it.
 - A `MULTIPLE_SERVICES` issue row is kept/flagged on its components: `Y` if any
   component is in use, `N` only if every parsed component is explicitly excluded,
   else `UNREVIEWED` (including when parsing yielded no components — the manual-
@@ -319,11 +321,18 @@ maintaining it:
   reports with region `global`. An earlier build counted any region, which put
   open `MULTIPLE_SERVICES` events from `me-central-1` and `me-south-1` on the
   Route 53 row (44,640 minutes impacted for October). Such events are listed in
-  `global_service_events_in_other_regions_not_counted` instead. All other services get regional rows
+  `global_service_events_in_other_regions_not_counted` instead (only when
+  `RegionScope` is empty; otherwise they are dropped by the region scope, below).
+  All other services get regional rows
   only, never a `global` row. The set is short and tool-maintained; the Lambda
   response lists `global_events_for_non_global_services` so it can be extended,
   and `services_without_rows` for in-scope services with no applicable region
   (e.g. `RegionScope=global` with a regional service).
+- **Region scope is applied to events.** When `RegionScope` is set, events whose
+  region is not listed are dropped before any calculation (the response shows
+  `events_dropped_by_region_scope`: region to number of distinct events). That
+  includes `global`-region events if `global` is not listed, and a global service
+  then has no row at all. An empty `RegionScope` keeps every region.
 - **Official names are curated, never inferred.** AWS Health returns only a short
   service code, and no AWS source maps codes to display names, so
   `src/ReferenceOds/ServiceNames/service_names.csv` is a human-approved list

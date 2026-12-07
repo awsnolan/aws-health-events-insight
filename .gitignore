@@ -19,3 +19,6 @@ venv/
 
 # Local working copy of the service allowlist, if downloaded to edit
 /services_in_use.csv
+
+# Local source list used to derive service_names.csv; deliberately not tracked
+/services-match.txt
