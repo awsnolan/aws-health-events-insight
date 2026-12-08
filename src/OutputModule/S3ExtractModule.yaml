@@ -63,6 +63,20 @@ Parameters:
       region is not listed are dropped from both the issue and service extracts.
       Use the literal "global" to include global-service events (Billing, IAM,
       CloudFront, Route 53).
+  EnableAvailabilityExtract:
+    Type: String
+    Default: "no"
+    AllowedValues:
+      - "yes"
+      - "no"
+    Description: >-
+      yes: also deploy the monthly availability extract (minutes available per
+      in-scope service per region, from the Health event windows). It reads the
+      same services_in_use.csv as the issue/service extract (read-only), so it
+      needs ServiceUsageMode other than off. Uses ExtractSchedule and RegionScope.
+
+Conditions:
+  DeployAvailability: !Equals [ !Ref EnableAvailabilityExtract, "yes" ]
 
 Resources:
   S3ExtractRole:
@@ -349,6 +363,14 @@ Resources:
                   o['count'] += 1
                   arn_comp.setdefault(r.get('event_arn', ''), set()).add(k)
 
+              # A service seen for the first time is added to the scope file as in_use=N
+              # (out of scope until an operator reviews it), and is listed in
+              # new_services.csv. Services already in the file, including blank
+              # (unreviewed) ones, keep whatever the operator set.
+              new = sorted(k for k in observed if k not in curated)
+              for k in new:
+                  curated[k] = {'in_use': 'N', 'service_name': observed[k]['name'], 'first_seen': ts}
+
               # Flag issue rows. Account-specific events are inherently "used".
               for r in issue_rows:
                   if (r.get('scope') or '') != 'PUBLIC':
@@ -386,7 +408,6 @@ Resources:
                   service_rows = [r for r in service_rows if r.get('service_in_use') == 'Y']
 
               # New-service detection + reference merge (carry forward operator decisions).
-              new = sorted(k for k in observed if k not in curated)
               merged = []
               for k in sorted(set(curated) | set(observed)):
                   cur = curated.get(k, {})
@@ -435,3 +456,557 @@ Resources:
       FunctionName: !GetAtt S3ExtractFunction.Arn
       Principal: events.amazonaws.com
       SourceArn: !GetAtt S3ExtractScheduleRule.Arn
+
+  # ---------------------------------------------------------------------------
+  # Monthly availability extract (opt-in). Separate role and function so a fault
+  # here cannot stop the issue/service extract above. Read-only on the shared
+  # services_in_use.csv: only S3ExtractFunction creates/rewrites that file.
+  # ---------------------------------------------------------------------------
+  AvailabilityRole:
+    Type: AWS::IAM::Role
+    Condition: DeployAvailability
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: availability-extract-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Athena
+                Effect: Allow
+                Action:
+                  - athena:StartQueryExecution
+                  - athena:GetQueryExecution
+                  - athena:GetWorkGroup
+                Resource: !Sub "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/primary"
+              - Sid: GlueCatalog
+                Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${ResourcePrefix}${HeidiDataCollectionDB}"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${ResourcePrefix}${HeidiDataCollectionDB}/*"
+              - Sid: LakeFormation
+                Effect: Allow
+                Action: lakeformation:GetDataAccess
+                Resource: "*"
+              - Sid: S3Read
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${DataCollectionBucket}"
+                  - !Sub "arn:${AWS::Partition}:s3:::${DataCollectionBucket}/*"
+              - Sid: S3WriteScoped
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${DataCollectionBucket}/heidi-extract-tmp/*"
+                  - !Sub "arn:${AWS::Partition}:s3:::${DataCollectionBucket}/heidi-extracts/availability/*"
+
+  AvailabilityFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployAvailability
+    Properties:
+      Handler: index.handler
+      Runtime: python3.14
+      Timeout: 600
+      MemorySize: 256
+      Role: !GetAtt AvailabilityRole.Arn
+      Environment:
+        Variables:
+          DB: !Sub "${ResourcePrefix}${HeidiDataCollectionDB}"
+          OUTPUT_BUCKET: !Ref DataCollectionBucket
+          WORKGROUP: primary
+          REGION_SCOPE: !Ref RegionScope
+          SERVICES_IN_USE_KEY: DataCollection-metadata/ReferenceOds/ServicesInUse/services_in_use.csv
+          SERVICE_NAMES_KEY: DataCollection-metadata/ReferenceOds/ServiceNames/service_names.csv
+      Code:
+        ZipFile: |
+          import os, time, io, csv, re
+          import boto3
+          from botocore.exceptions import ClientError
+          from datetime import datetime, timedelta, timezone
+
+          athena = boto3.client('athena')
+          s3 = boto3.client('s3')
+
+          DB = os.environ['DB']
+          BUCKET = os.environ['OUTPUT_BUCKET']
+          WG = os.environ.get('WORKGROUP', 'primary')
+          REGION_SCOPE = sorted(set(x.strip().lower() for x in os.environ.get('REGION_SCOPE', '').split(',') if x.strip()))
+          REF_KEY = os.environ.get('SERVICES_IN_USE_KEY',
+              'DataCollection-metadata/ReferenceOds/ServicesInUse/services_in_use.csv')
+          TABLE = '"AwsDataCatalog"."' + DB + '"."awshealthevent"'
+          TMP = 's3://' + BUCKET + '/heidi-extract-tmp/'
+
+          NAMES_KEY = os.environ.get('SERVICE_NAMES_KEY',
+              'DataCollection-metadata/ReferenceOds/ServiceNames/service_names.csv')
+          MAX_MONTHS = 36
+          MAX_DETAIL = 200
+          # Services with no regional footprint (canonical keys, as from canon()).
+          # Each gets a single "global" row, counting only events Health reports with
+          # region "global", and no per-region rows. Every other service gets per-region rows only.
+          # Tool-maintained and deliberately short: extend it when the response
+          # lists a service under global_events_for_non_global_services.
+          GLOBAL_SERVICES = frozenset(['ROUTE53', 'CLOUDFRONT', 'IAM', 'BILLING'])
+          MONTH_RE = re.compile(r'^(\d{4})-(0[1-9]|1[0-2])$')
+          FIELDS = ['month', 'service', 'service_key', 'region', 'period_minutes',
+                    'minutes_impacted', 'minutes_available', 'availability_pct',
+                    'event_count', 'open_event_count', 'month_complete', 'basis', 'name_source']
+
+          # Keep ALIAS, canon() and flag_for() identical to S3ExtractFunction: both
+          # outputs must treat services_in_use.csv the same way (tests enforce this).
+          ALIAS = {
+              'ELASTICCOMPUTECLOUD': 'EC2',
+              'SIMPLESTORAGESERVICE': 'S3',
+              'RELATIONALDATABASESERVICE': 'RDS',
+              'ELASTICLOADBALANCING': 'ELB',
+              'ELASTICCONTAINERSERVICE': 'ECS',
+              'ELASTICKUBERNETESSERVICE': 'EKS',
+              'VIRTUALPRIVATECLOUD': 'VPC',
+              'SIMPLEQUEUESERVICE': 'SQS',
+              'SIMPLENOTIFICATIONSERVICE': 'SNS',
+              'IDENTITYANDACCESSMANAGEMENT': 'IAM',
+              'KEYMANAGEMENTSERVICE': 'KMS',
+              'DATABASEMIGRATIONSERVICE': 'DMS',
+              'ELASTICFILESYSTEM': 'EFS',
+          }
+
+          def canon(s):
+              if not s:
+                  return ''
+              k = re.sub(r'[^A-Z0-9]', '', s.upper())
+              k = re.sub(r'^(AWS|AMAZON)', '', k)
+              return ALIAS.get(k, k)
+
+          def flag_for(curated, key):
+              iu = (curated.get(key, {}).get('in_use', '') or '').strip().upper()
+              if iu == 'Y':
+                  return 'Y'
+              if iu == 'N':
+                  return 'N'
+              return 'UNREVIEWED'
+
+          # Same event selection as the service-grain extract: issue category,
+          # latest record per (event, account), MULTIPLE_SERVICES exploded into
+          # its affected/recovered components.
+          LATEST_CTE = (
+              "WITH latest AS ("
+              "  SELECT detail.eventarn AS event_arn,"
+              "         COALESCE(detail.affectedAccount, account) AS affected_account,"
+              "         detail.eventregion AS region, detail.service AS service_raw,"
+              "         detail.eventscopecode AS scope,"
+              "         detail.eventtypecode AS event_type_code,"
+              "         CAST(date_parse(detail.starttime, '%a, %e %b %Y %H:%i:%s GMT') AS timestamp) AS start_time,"
+              "         CAST(date_parse(detail.endtime, '%a, %e %b %Y %H:%i:%s GMT') AS timestamp) AS end_time,"
+              "         detail.eventdescription[1].latestdescription AS descr,"
+              "         rank() OVER (PARTITION BY detail.eventarn, COALESCE(detail.affectedAccount, account) ORDER BY time DESC) AS rk"
+              "  FROM " + TABLE + " WHERE detail.eventtypecategory = 'issue')"
+          )
+          PARSED_CTE = (
+              ", parsed AS ("
+              "  SELECT event_arn, affected_account, region, service_raw, scope, event_type_code, start_time, end_time,"
+              "         regexp_extract(descr, 'affected by this event:\\s*([^.]*)', 1) AS affected_blob,"
+              "         regexp_extract(descr, 'now operating normally:\\s*([^.]*)', 1) AS recovered_blob"
+              "  FROM latest WHERE rk = 1)"
+          )
+          COMPONENT_CTE = (
+              ", comp AS ("
+              " SELECT trim(regexp_replace(svc, '\\([^)]*\\)', '')) AS service, 'affected' AS service_status,"
+              "        region, start_time, end_time, event_arn"
+              " FROM parsed CROSS JOIN UNNEST(split(affected_blob, ',')) AS t(svc)"
+              " WHERE affected_blob <> '' AND trim(regexp_replace(svc, '\\([^)]*\\)', '')) <> ''"
+              " UNION ALL"
+              " SELECT trim(regexp_replace(svc, '\\([^)]*\\)', '')) AS service, 'recovered' AS service_status,"
+              "        region, start_time, end_time, event_arn"
+              " FROM parsed CROSS JOIN UNNEST(split(recovered_blob, ',')) AS t(svc)"
+              " WHERE recovered_blob <> '' AND trim(regexp_replace(svc, '\\([^)]*\\)', '')) <> ''"
+              " UNION ALL"
+              " SELECT service_raw AS service, 'single' AS service_status,"
+              "        region, start_time, end_time, event_arn"
+              " FROM parsed WHERE service_raw <> 'MULTIPLE_SERVICES')"
+          )
+
+          def ts_lit(d):
+              return "TIMESTAMP '" + d.strftime('%Y-%m-%d %H:%M:%S') + "'"
+
+          def overlap_where(a, b):
+              # a, b are datetimes built from validated month strings (never raw input).
+              return (" WHERE start_time < " + ts_lit(b) +
+                      " AND (end_time IS NULL OR end_time > " + ts_lit(a) + ")")
+
+          def events_sql(a, b):
+              return (LATEST_CTE + PARSED_CTE + COMPONENT_CTE +
+                      " SELECT service, service_status, region, start_time, end_time, event_arn FROM comp" +
+                      overlap_where(a, b))
+
+          def multi_sql(a, b):
+              return (LATEST_CTE +
+                      " SELECT DISTINCT event_arn FROM latest WHERE rk = 1 AND service_raw = 'MULTIPLE_SERVICES'" +
+                      overlap_where(a, b).replace(' WHERE ', ' AND ', 1))
+
+          # ---- pure calculation (no I/O) -----------------------------------
+          def parse_month(m):
+              mt = MONTH_RE.match(m) if isinstance(m, str) else None
+              if not mt:
+                  raise ValueError('invalid month ' + repr(m) + ' (expected YYYY-MM)')
+              return int(mt.group(1)), int(mt.group(2))
+
+          def month_str(y, mo):
+              return '%04d-%02d' % (y, mo)
+
+          def month_window(m):
+              y, mo = parse_month(m)
+              start = datetime(y, mo, 1)
+              end = datetime(y + 1, 1, 1) if mo == 12 else datetime(y, mo + 1, 1)
+              return start, end
+
+          def resolve_months(event, now):
+              event = event or {}
+              if 'months' in event:
+                  ms = event['months']
+                  if not isinstance(ms, list) or not ms:
+                      raise ValueError('months must be a non-empty list of YYYY-MM strings')
+              elif 'from' in event or 'to' in event:
+                  if 'from' not in event or 'to' not in event:
+                      raise ValueError('from and to must be given together')
+                  y, mo = parse_month(event['from'])
+                  y2, mo2 = parse_month(event['to'])
+                  if (y, mo) > (y2, mo2):
+                      raise ValueError('from is after to')
+                  ms = []
+                  while (y, mo) <= (y2, mo2):
+                      ms.append(month_str(y, mo))
+                      y, mo = (y + 1, 1) if mo == 12 else (y, mo + 1)
+              else:
+                  y, mo = now.year, now.month
+                  py, pmo = (y - 1, 12) if mo == 1 else (y, mo - 1)
+                  ms = [month_str(py, pmo), month_str(y, mo)]
+              out = sorted(set(ms))
+              if len(out) > MAX_MONTHS:
+                  raise ValueError('too many months (max ' + str(MAX_MONTHS) + ')')
+              for m in out:
+                  if month_window(m)[0] > now:
+                      raise ValueError('month is in the future: ' + m)
+              return out
+
+          def parse_ts(s):
+              s = (s or '').strip()
+              if not s:
+                  return None
+              for f in ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %H:%M:%S'):
+                  try:
+                      return datetime.strptime(s, f)
+                  except ValueError:
+                      pass
+              raise ValueError('bad timestamp ' + repr(s))
+
+          def prepare_events(rows):
+              events, bad = [], 0
+              for r in rows:
+                  try:
+                      st = parse_ts(r.get('start_time'))
+                      en = parse_ts(r.get('end_time'))
+                  except ValueError:
+                      bad += 1
+                      continue
+                  key = canon((r.get('service') or '').strip())
+                  if st is None or not key:
+                      bad += 1
+                      continue
+                  events.append({'key': key,
+                                 'region': (r.get('region') or '').strip().lower(),
+                                 'arn': r.get('event_arn', ''), 'start': st, 'end': en})
+              return events, bad
+
+          def to_minutes(seconds):
+              # whole minutes, half up, rounded once on the merged total
+              return int((seconds + 30) // 60)
+
+          def merged_seconds(ivals):
+              total = 0.0
+              cs = ce = None
+              for s, e in sorted(ivals):
+                  if ce is None or s > ce:
+                      if ce is not None:
+                          total += (ce - cs).total_seconds()
+                      cs, ce = s, e
+                  elif e > ce:
+                      ce = e
+              if ce is not None:
+                  total += (ce - cs).total_seconds()
+              return total
+
+          def region_match(row_region, event_region):
+              # A regional row also takes global-region events (they affect every region).
+              return row_region == 'all' or event_region == row_region or event_region == 'global'
+
+          def row_regions_for(svc, regions):
+              # regions is the RegionScope list; empty means every region is in scope.
+              if svc['key'] in GLOBAL_SERVICES:
+                  return ['global'] if (not regions or 'global' in regions) else []
+              return [r for r in regions if r != 'global'] if regions else ['all']
+
+          def apply_region_scope(events, regions):
+              # Drop events whose region is not in RegionScope (empty scope keeps all).
+              # Returns (kept, {dropped_region: number of distinct events dropped}).
+              if not regions:
+                  return events, {}
+              kept, dropped = [], {}
+              for e in events:
+                  if e['region'] in regions:
+                      kept.append(e)
+                  else:
+                      dropped.setdefault(e['region'], set()).add(e['arn'])
+              return kept, {r: len(a) for r, a in sorted(dropped.items())}
+
+          def build_rows(month, services, regions, events, now):
+              w_start, w_end = month_window(month)
+              if w_start > now:
+                  raise ValueError('month is in the future: ' + month)
+              complete = now >= w_end
+              eff_end = w_end if complete else now
+              period = to_minutes((eff_end - w_start).total_seconds())
+              by_key = {}
+              for e in events:
+                  by_key.setdefault(e['key'], []).append(e)
+              rows = []
+              for svc in services:
+                  is_global = svc['key'] in GLOBAL_SERVICES
+                  for region in row_regions_for(svc, regions):
+                      ivals, arns, open_arns, counted = [], set(), set(), {}
+                      for e in by_key.get(svc['key'], []):
+                          if is_global:
+                              # only events Health reports as global; a regional event that
+                              # lists the service (e.g. me-central-1) is not global impact
+                              if e['region'] != 'global':
+                                  continue
+                          elif not region_match(region, e['region']):
+                              continue
+                          s = max(e['start'], w_start)
+                          en = min(e['end'] if e['end'] is not None else eff_end, eff_end)
+                          if en <= s:
+                              continue
+                          ivals.append((s, en))
+                          arns.add(e['arn'])
+                          counted[(e['arn'], e['start'], e['end'])] = e
+                          if e['end'] is None:
+                              open_arns.add(e['arn'])
+                      impacted = min(to_minutes(merged_seconds(ivals)), period)
+                      avail = period - impacted
+                      rows.append({
+                          'month': month, 'service': svc['name'], 'service_key': svc['key'],
+                          'region': region, 'period_minutes': period,
+                          'minutes_impacted': impacted, 'minutes_available': avail,
+                          'availability_pct': ('%.4f' % (100.0 * avail / period)) if period else '',
+                          'event_count': len(arns), 'open_event_count': len(open_arns),
+                          'month_complete': 'Y' if complete else 'N',
+                          'basis': 'health_event_window',
+                          'name_source': svc.get('name_source', 'reference'),
+                          '_events': [counted[k] for k in sorted(counted, key=lambda k: (k[1], k[0]))]})
+              return rows
+
+          def detail_for(month, rows):
+              # Which events make up each row's figure (diagnostics; not in the CSV).
+              out = []
+              for r in rows:
+                  for e in r.get('_events', []):
+                      out.append({'month': month, 'service_key': r['service_key'], 'region': r['region'],
+                                  'event_arn': e['arn'], 'event_region': e['region'],
+                                  'start_utc': e['start'].strftime('%Y-%m-%d %H:%M:%S'),
+                                  'end_utc': e['end'].strftime('%Y-%m-%d %H:%M:%S') if e['end'] else 'open'})
+              return out
+
+          # ---- I/O ---------------------------------------------------------
+          def run(query):
+              qid = athena.start_query_execution(
+                  QueryString=query,
+                  QueryExecutionContext={'Database': DB},
+                  WorkGroup=WG,
+                  ResultConfiguration={'OutputLocation': TMP})['QueryExecutionId']
+              while True:
+                  qe = athena.get_query_execution(QueryExecutionId=qid)['QueryExecution']
+                  state = qe['Status']['State']
+                  if state in ('SUCCEEDED', 'FAILED', 'CANCELLED'):
+                      break
+                  time.sleep(2)
+              if state != 'SUCCEEDED':
+                  raise Exception('Athena ' + state + ': ' + qe['Status'].get('StateChangeReason', ''))
+              return qid
+
+          def fetch(select):
+              qid = run(select)
+              obj = s3.get_object(Bucket=BUCKET, Key='heidi-extract-tmp/' + qid + '.csv')
+              return list(csv.DictReader(io.StringIO(obj['Body'].read().decode('utf-8'))))
+
+          def load_reference():
+              # Read-only. Unlike the extract function, a missing file is an error here:
+              # without the shared scope file there is nothing to report on.
+              obj = s3.get_object(Bucket=BUCKET, Key=REF_KEY)
+              rows = list(csv.DictReader(io.StringIO(obj['Body'].read().decode('utf-8'))))
+              d = {}
+              for r in rows:
+                  k = (r.get('service_key') or '').strip()
+                  if not k:
+                      continue
+                  d[k.upper()] = {
+                      'in_use': (r.get('in_use') or '').strip(),
+                      'service_name': (r.get('service_name') or '').strip(),
+                  }
+              return d
+
+          def load_names():
+              # Approved display names, matched by EXACT service_key (no case folding,
+              # no canon(), no aliasing): a key that is not listed exactly gets no name.
+              # Returns None if the file does not exist. Duplicate keys are ambiguous,
+              # so they fail the run instead of one being picked.
+              try:
+                  obj = s3.get_object(Bucket=BUCKET, Key=NAMES_KEY)
+              except ClientError as e:
+                  if e.response.get('Error', {}).get('Code') == 'NoSuchKey':
+                      return None
+                  raise
+              names = {}
+              for r in csv.DictReader(io.StringIO(obj['Body'].read().decode('utf-8'))):
+                  k = (r.get('service_key') or '').strip()
+                  n = (r.get('official_name') or '').strip()
+                  if not k or not n:
+                      continue
+                  if k in names:
+                      raise ValueError('duplicate service_key in ' + NAMES_KEY + ': ' + k)
+                  names[k] = n
+              return names
+
+          def in_scope(curated, names):
+              out = []
+              for k in sorted(curated):
+                  if flag_for(curated, k) != 'Y':
+                      continue
+                  if k in names:
+                      out.append({'key': k, 'name': names[k], 'name_source': 'curated'})
+                  else:
+                      # not approved: show the shared file's value unchanged and say so
+                      out.append({'key': k, 'name': curated[k].get('service_name') or k,
+                                  'name_source': 'reference'})
+              return out
+
+          def write_csv(rows, key):
+              buf = io.StringIO()
+              w = csv.DictWriter(buf, fieldnames=FIELDS, extrasaction='ignore', quoting=csv.QUOTE_ALL)
+              w.writeheader()
+              for r in rows:
+                  w.writerow({k: r.get(k, '') for k in FIELDS})
+              s3.put_object(Bucket=BUCKET, Key=key, Body=buf.getvalue().encode('utf-8'))
+
+          def handler(event, context):
+              now = datetime.now(timezone.utc).replace(tzinfo=None)
+              ts = str(int(time.time() * 1000))
+              months = resolve_months(event, now)
+              detail = (event or {}).get('detail', False)
+              if not isinstance(detail, bool):
+                  raise ValueError('detail must be true or false')
+              names = load_names()
+              services = in_scope(load_reference(), names or {})
+              if not services:
+                  raise Exception('No services with in_use=Y in ' + REF_KEY +
+                                  '; mark in-scope services Y (ServiceUsageMode must not be off).')
+
+              span_start = month_window(months[0])[0]
+              span_end = month_window(months[-1])[1]
+              comp_rows = fetch(events_sql(span_start, span_end))
+              events, bad = prepare_events(comp_rows)
+              events, dropped_by_region = apply_region_scope(events, REGION_SCOPE)
+
+              # Multi-service events whose affected/recovered lists did not parse
+              # contribute nothing above; surface them so the gap is visible.
+              parsed = set(r['event_arn'] for r in comp_rows if r.get('service_status') in ('affected', 'recovered'))
+              multi = set(r['event_arn'] for r in fetch(multi_sql(span_start, span_end)))
+              unparsed = sorted(multi - parsed)
+              if unparsed:
+                  print('UNPARSED MULTIPLE_SERVICES EVENTS (' + str(len(unparsed)) + '): ' + ', '.join(unparsed[:20]))
+
+              # Events for global services that Health reports in a regional scope are not
+              # counted on the global row; list them (service:region) so they are visible.
+              in_scope_keys = set(x['key'] for x in services)
+              other_region = sorted(set(e['key'] + ':' + e['region'] for e in events
+                                        if e['key'] in GLOBAL_SERVICES and e['key'] in in_scope_keys
+                                        and e['region'] != 'global'))
+              # Global-region events on services not in GLOBAL_SERVICES still reduce that
+              # service's regional rows; list them so the set can be extended.
+              odd_global = sorted(set(e['key'] for e in events
+                                      if e['region'] == 'global' and e['key'] not in GLOBAL_SERVICES))
+              if odd_global:
+                  print('GLOBAL-REGION EVENTS ON NON-GLOBAL SERVICES: ' + ', '.join(odd_global[:20]))
+
+              total = 0
+              keys_with_rows = set()
+              detail_rows = []
+              for m in months:
+                  rows = build_rows(m, services, REGION_SCOPE, events, now)
+                  if detail:
+                      detail_rows.extend(detail_for(m, rows))
+                  total += len(rows)
+                  keys_with_rows.update(r['service_key'] for r in rows)
+                  for key in ('heidi-extracts/availability/month=' + m + '/run=' + ts + '/availability.csv',
+                              'heidi-extracts/availability/month=' + m + '/latest/availability.csv'):
+                      write_csv(rows, key)
+              result = {'ok': True, 'run': ts, 'months': months, 'services': len(services),
+                      'regions': REGION_SCOPE or ['all'], 'rows': total,
+                      'skipped_events': bad,
+                      'events_dropped_by_region_scope': dropped_by_region,
+                      'official_names_file_found': names is not None,
+                      'services_without_official_name': sorted(x['key'] for x in services if x['name_source'] != 'curated'),
+                      'services_without_rows': sorted(set(x['key'] for x in services) - keys_with_rows),
+                      'global_events_for_non_global_services': odd_global[:20],
+                      'global_service_events_in_other_regions_not_counted': other_region[:50],
+                      'unparsed_multi_service_events': unparsed[:20],
+                      'unparsed_multi_service_event_count': len(unparsed)}
+              if detail:
+                  result['detail_events'] = detail_rows[:MAX_DETAIL]
+                  result['detail_events_truncated'] = len(detail_rows) > MAX_DETAIL
+              return result
+
+  AvailabilityScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: DeployAvailability
+    Properties:
+      Description: "Scheduled monthly availability extract to S3 (previous + current month)"
+      ScheduleExpression: !Ref ExtractSchedule
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt AvailabilityFunction.Arn
+          Id: availabilityTarget
+
+  AvailabilityInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: DeployAvailability
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt AvailabilityFunction.Arn
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AvailabilityScheduleRule.Arn
+
+Outputs:
+  AvailabilityFunctionName:
+    Condition: DeployAvailability
+    Description: >-
+      Invoke with a months list (YYYY-MM strings) or a from/to range for
+      on-demand or backfill runs, e.g. months = ["2026-10"].
+    Value: !Ref AvailabilityFunction

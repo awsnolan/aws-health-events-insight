@@ -272,14 +272,16 @@ How the name-matching problem is solved:
 - **Alias map** (tool-maintained, in the Lambda) bridges the long marketing
   names from `MULTIPLE_SERVICES` free text onto the short codes
   (`Elastic Compute Cloud` → `EC2`). Incomplete by design.
-- **Fail-open + new-service detection.** Anything not yet classified is kept and
-  flagged `UNREVIEWED`, never silently hidden. Each run lists services it has
-  not seen classified before in
-  `heidi-extracts/service-review/latest/new_services.csv` (and in the Lambda
-  response / CloudWatch log), and refreshes
-  `.../services_observed.csv`. The curated `services_in_use.csv` carries the
-  operator's decisions forward and auto-appends new services with a blank
-  `in_use` for them to review.
+- **New-service detection (new services start as `N`).** A service seen for the
+  first time is appended to `services_in_use.csv` with `in_use=N`, so it is out of
+  scope for the availability CSV until an operator sets it to `Y`. Each run lists
+  such services in `heidi-extracts/service-review/latest/new_services.csv` (and in
+  the Lambda response / CloudWatch log) and refreshes `.../services_observed.csv`.
+  Services already in the file, including rows an operator left blank (shown as
+  `UNREVIEWED`), are never changed. This replaced an earlier fail-open design that
+  kept new services flagged `UNREVIEWED`; the consequence is that in `filter` mode
+  a brand-new service is dropped from the extract until reviewed. A service that
+  has an SLA but has never appeared in an event has no row until someone adds it.
 - A `MULTIPLE_SERVICES` issue row is kept/flagged on its components: `Y` if any
   component is in use, `N` only if every parsed component is explicitly excluded,
   else `UNREVIEWED` (including when parsing yielded no components — the manual-
@@ -298,3 +300,70 @@ Formation grant**, so Athena returns `TABLE_NOT_FOUND` until the
 `IAM_ALLOWED_PRINCIPALS` grant is re-applied to it (see the LF section). This
 makes the LF-grants-as-code backlog item effectively required for S3-only
 redeploys, not optional.
+
+## Monthly availability extract
+
+`AvailabilityFunction` (opt-in via `EnableAvailabilityExtract`, in
+`OutputModule/S3ExtractModule.yaml`) writes
+`heidi-extracts/availability/month=YYYY-MM/{latest,run=<ts>}/availability.csv`.
+Backlog item 5 has the full spec and decisions; the points worth knowing when
+maintaining it:
+
+- **Separate function and role** from `S3ExtractFunction`, so a fault here cannot
+  stop the issue/service extract. It can write only under
+  `heidi-extracts/availability/` and `heidi-extract-tmp/`.
+- **Same scope file.** It reads `services_in_use.csv` (same key) on every run and
+  never writes it. `ALIAS`, `canon()` and `flag_for()` are copies of the extract
+  function's; `tests/test_availability.py` fails if they drift or if the
+  `SERVICES_IN_USE_KEY` values differ.
+- **Global services** (`GLOBAL_SERVICES`: Route 53, CloudFront, IAM, Billing) get
+  one `global` row and no regional rows. That row counts only events Health
+  reports with region `global`. An earlier build counted any region, which put
+  open `MULTIPLE_SERVICES` events from `me-central-1` and `me-south-1` on the
+  Route 53 row (44,640 minutes impacted for October). Such events are listed in
+  `global_service_events_in_other_regions_not_counted` instead (only when
+  `RegionScope` is empty; otherwise they are dropped by the region scope, below).
+  All other services get regional rows
+  only, never a `global` row. The set is short and tool-maintained; the Lambda
+  response lists `global_events_for_non_global_services` so it can be extended,
+  and `services_without_rows` for in-scope services with no applicable region
+  (e.g. `RegionScope=global` with a regional service).
+- **Region scope is applied to events.** When `RegionScope` is set, events whose
+  region is not listed are dropped before any calculation (the response shows
+  `events_dropped_by_region_scope`: region to number of distinct events). That
+  includes `global`-region events if `global` is not listed, and a global service
+  then has no row at all. An empty `RegionScope` keeps every region.
+- **Official names are curated, never inferred.** AWS Health returns only a short
+  service code, and no AWS source maps codes to display names, so
+  `src/ReferenceOds/ServiceNames/service_names.csv` is a human-approved list
+  (columns `service_key`, `official_name`, `source_code`). The Lambda matches
+  `service_key` exactly (no `canon()`, no case folding, no aliasing); duplicate
+  keys fail the run; an unlisted service keeps the shared file's value and is
+  marked `name_source=reference`. The initial rows were derived from
+  `services-match.txt` (code upper-cased with any `:global` qualifier removed;
+  `elasticfilesystem` keyed as `EFS`, the key the shared file uses; `awswaf`
+  keyed as `WAF`, confirmed by the owner). `devops-agent` was left out because it
+  has no key. Rows added by
+  hand carry `source_code=user-approved`. The Lambda response lists
+  `services_without_official_name`.
+- **SLA URLs are retained** in the `sla_url` column of `service_names.csv` (from
+  `services-match.txt`) for future use. The Lambda ignores the column and the
+  availability CSV does not output it. Blank where the source had none
+  (`CERTIFICATEMANAGER`, `CLOUDSHELL`, `DATAPIPELINE`) and for hand-added rows.
+  Only `devops-agent` from the source is not in the CSV (no key, no URL).
+- **Scope rule: no SLA, not tracked.** The names file lists the services that have
+  an SLA entry. A service with no SLA (for example `RAM`, `STS`, `CLOUDSHELL`,
+  `DATAPIPELINE`) is deliberately absent and should be `in_use=N` in
+  `services_in_use.csv`. If an in-scope (`Y`) service has no row here, the Lambda
+  response lists it under `services_without_official_name`: either add its
+  approved name, or set it to `N`.
+- **Calculation** is in pure functions (`month_window`, `merged_seconds`,
+  `build_rows`) with no I/O. Events overlapping the month are clipped, merged per
+  service and region, then rounded once to whole minutes. All times are UTC.
+- **Gaps are surfaced, not hidden.** `MULTIPLE_SERVICES` events whose affected
+  list did not parse contribute nothing; their ARNs are logged and returned in the
+  Lambda response (`unparsed_multi_service_events`). Rows that cannot be parsed
+  are counted in `skipped_events`.
+- **Event times are lifecycle, not measured impact** (see the caveat in
+  `BACKLOG.md`). Open events are counted to the end of the month or to now, and
+  flagged in `open_event_count`.

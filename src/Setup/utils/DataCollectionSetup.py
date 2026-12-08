@@ -297,6 +297,9 @@ def read_parameters(file_path):
     # Access the variables
     enable_health_module = parameters.get('EnableHealthModule', '')
     output_mode = parameters.get('OutputMode', 's3')
+    # Optional: only passed to the stack when present in ParametersDataCollection.txt,
+    # so a missing line leaves the stack's current value untouched.
+    enable_availability_extract = parameters.get('EnableAvailabilityExtract', '')
     enable_notification_module = parameters.get('EnableNotificationModule', '')
     data_collection_region = parameters.get('DataCollectionRegion', '')
     data_collection_account_id = parameters.get('DataCollectionAccountID', '')
@@ -318,6 +321,7 @@ def read_parameters(file_path):
     return {
         'EnableHealthModule': enable_health_module,
         'OutputMode': output_mode,
+        'EnableAvailabilityExtract': enable_availability_extract,
         'EnableNotificationModule': enable_notification_module,
         'DataCollectionRegion': data_collection_region,
         'DataCollectionAccountID': data_collection_account_id,
@@ -378,6 +382,8 @@ def setup():
                 f"EnableHealthModule={parameters_dict['EnableHealthModule']} " \
                 f"OutputMode={parameters_dict['OutputMode']} " \
                 f"EnableNotificationModule={parameters_dict['EnableNotificationModule']} " 
+    if parameters_dict['EnableAvailabilityExtract'] in ('yes', 'no'):
+        parameters += f"EnableAvailabilityExtract={parameters_dict['EnableAvailabilityExtract']} "
     
     #Update tags here
     # Call the tag function to get the tag key and value
