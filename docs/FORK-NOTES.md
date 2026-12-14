@@ -348,15 +348,20 @@ maintaining it:
   `services_without_official_name`.
 - **SLA URLs are retained** in the `sla_url` column of `service_names.csv` (from
   `services-match.txt`) for future use. The Lambda ignores the column and the
-  availability CSV does not output it. Blank where the source had none
-  (`CERTIFICATEMANAGER`, `CLOUDSHELL`, `DATAPIPELINE`) and for hand-added rows.
-  Only `devops-agent` from the source is not in the CSV (no key, no URL).
-- **Scope rule: no SLA, not tracked.** The names file lists the services that have
-  an SLA entry. A service with no SLA (for example `RAM`, `STS`, `CLOUDSHELL`,
-  `DATAPIPELINE`) is deliberately absent and should be `in_use=N` in
-  `services_in_use.csv`. If an in-scope (`Y`) service has no row here, the Lambda
-  response lists it under `services_without_official_name`: either add its
-  approved name, or set it to `N`.
+  availability CSV does not output it. `sla_status` says why a URL is or is not
+  there: `sla` (a URL is required) or `none` (the owner confirmed the service has
+  no SLA, so the URL is blank). Any other value, or a URL that disagrees with the
+  status, fails `tests/test_availability.py`, so a blank URL is never ambiguous.
+  `none` today: `CERTIFICATEMANAGER`, `IAMIDENTITYCENTER`. Only `devops-agent`
+  from the source is not in the file (no key, no URL).
+- **Scope rule: the customer decides, not the SLA.** Having an SLA is not what puts
+  a service in scope; `in_use=Y` is. `RAM`, `STS`, `CLOUDSHELL` and `DATAPIPELINE`
+  are `N` because the customer does not want them. `CERTIFICATEMANAGER` and
+  `IAMIDENTITYCENTER` have no SLA but are `Y` because the customer asked to see
+  their availability, so their `sla_status` is `none`. Every in-scope (`Y`)
+  service needs a row in `service_names.csv`; if one is missing the Lambda lists
+  it under `services_without_official_name`: add its approved name, or set it
+  to `N`.
 - **Calculation** is in pure functions (`month_window`, `merged_seconds`,
   `build_rows`) with no I/O. Events overlapping the month are clipped, merged per
   service and region, then rounded once to whole minutes. All times are UTC.

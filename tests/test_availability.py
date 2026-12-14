@@ -577,7 +577,7 @@ def _names_rows():
 
 def test_names_file_columns_and_unique_keys():
     rows = _names_rows()
-    assert rows and list(rows[0].keys()) == ["service_key", "official_name", "source_code", "sla_url"]
+    assert rows and list(rows[0].keys()) == ["service_key", "official_name", "source_code", "sla_url", "sla_status"]
     keys = [r["service_key"] for r in rows]
     assert len(keys) == len(set(keys))
 
@@ -609,11 +609,25 @@ def test_names_file_source_code_traces_back_to_the_key():
         assert code.upper() == r["service_key"] or (code, r["service_key"]) in explicit, r
 
 
-def test_names_file_sla_urls_are_blank_or_aws_https_links():
+def test_names_file_sla_urls_are_aws_https_links_when_present():
     for r in _names_rows():
         u = r["sla_url"]
         assert u == "" or (u.startswith("https://aws.amazon.com/") and u == u.strip() and " " not in u), r
     assert sum(1 for r in _names_rows() if r["sla_url"]) >= 70  # retained from services-match.txt
+
+
+def test_names_file_sla_status_is_explicit_and_agrees_with_the_url():
+    # A blank URL is never ambiguous: status "none" records "no SLA exists" (a decision);
+    # status "sla" requires a URL. Anything else, or a mismatch, is a data error.
+    for r in _names_rows():
+        assert r["sla_status"] in ("sla", "none"), r
+        assert (r["sla_status"] == "sla") == bool(r["sla_url"]), r
+
+
+def test_names_file_services_confirmed_to_have_no_sla():
+    status = {r["service_key"]: r["sla_status"] for r in _names_rows()}
+    assert status["CERTIFICATEMANAGER"] == "none" and status["IAMIDENTITYCENTER"] == "none"
+    assert status["SQS"] == "sla"
 
 
 def test_names_file_leaves_out_unconfirmed_matches():
