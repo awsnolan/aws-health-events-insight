@@ -75,6 +75,10 @@ section.
    services that have no scope row, so this shows up in the run response; Comprehend
    needs its Health service code.
 
+   **Scope vs SLA.** A service can be tracked without an SLA when the customer
+   asks for it (Certificate Manager, IAM Identity Center); `service_names.csv`
+   records this as `sla_status=none` with a blank URL.
+
    **Decisions (confirmed later).** New services seen in events are added to the
    scope file as `in_use=N`. `RegionScope` is observed by the availability output:
    events from regions not listed are dropped (counts reported), and a global
